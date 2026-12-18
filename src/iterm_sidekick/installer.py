@@ -155,6 +155,7 @@ def write_launch_agent(
         "ProgramArguments": [str(python_bin), str(daemon_script)],
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ThrottleInterval": 2,
         "StandardOutPath": str(LOG_DIR / "stdout.log"),
         "StandardErrorPath": str(LOG_DIR / "stderr.log"),
         "EnvironmentVariables": {

@@ -10,7 +10,7 @@ brew install iterm-sidekick
 iterm-sidekick install
 ```
 
-`iterm-sidekick install` starts a background macOS LaunchAgent automatically. Every iTerm2 window and tab opens with the right pane visible by default. Press `Cmd+Opt+H` to close or reopen it.
+`iterm-sidekick install` starts a background macOS LaunchAgent automatically. Every iTerm2 window and tab opens with the right pane visible by default. Press `Ctrl+Opt+H` to close or reopen it.
 
 ## What it does
 

@@ -217,6 +217,10 @@ def run_daemon() -> None:
                         continue
                     session = app.get_session_by_id(session_id)
                     if session is None:
+                        await asyncio.sleep(0.1)
+                        await app.async_refresh()
+                        session = app.get_session_by_id(session_id)
+                    if session is None:
                         continue
                     # Only auto-split when a tab starts fresh (1 pane)
                     tab = session.tab
@@ -240,23 +244,37 @@ def run_daemon() -> None:
                                 break
 
         async def monitor_toggle_shortcut() -> None:
-            # Intercept Cmd+Opt+H to toggle the helper pane cleanly
-            pattern = iterm2.KeystrokePattern()
-            pattern.required_modifiers = [iterm2.Modifier.COMMAND, iterm2.Modifier.OPTION]
-            pattern.forbidden_modifiers = [iterm2.Modifier.CONTROL, iterm2.Modifier.SHIFT]
-            pattern.characters_ignoring_modifiers = ["h", "H"]
-            async with iterm2.KeystrokeFilter(connection, [pattern]):
+            # Intercept Ctrl+Opt+H (primary, avoids macOS Hide Others Cmd+Opt+H)
+            # and Cmd+Opt+H (if Hide Others is remapped) to toggle the helper pane.
+            p_ctrl_opt = iterm2.KeystrokePattern()
+            p_ctrl_opt.required_modifiers = [iterm2.Modifier.CONTROL, iterm2.Modifier.OPTION]
+            p_ctrl_opt.forbidden_modifiers = [iterm2.Modifier.COMMAND, iterm2.Modifier.SHIFT]
+            p_ctrl_opt.characters_ignoring_modifiers = ["h", "H"]
+
+            p_cmd_opt = iterm2.KeystrokePattern()
+            p_cmd_opt.required_modifiers = [iterm2.Modifier.COMMAND, iterm2.Modifier.OPTION]
+            p_cmd_opt.forbidden_modifiers = [iterm2.Modifier.CONTROL, iterm2.Modifier.SHIFT]
+            p_cmd_opt.characters_ignoring_modifiers = ["h", "H"]
+
+            async with iterm2.KeystrokeFilter(connection, [p_ctrl_opt, p_cmd_opt]):
                 async with iterm2.KeystrokeMonitor(connection) as mon:
                     while True:
                         ks = await mon.async_get()
                         mods = set(ks.modifiers)
-                        if (
+                        is_h = (ks.characters_ignoring_modifiers or "").lower() == "h"
+                        is_ctrl_opt = (
+                            iterm2.Modifier.CONTROL in mods
+                            and iterm2.Modifier.OPTION in mods
+                            and iterm2.Modifier.COMMAND not in mods
+                            and iterm2.Modifier.SHIFT not in mods
+                        )
+                        is_cmd_opt = (
                             iterm2.Modifier.COMMAND in mods
                             and iterm2.Modifier.OPTION in mods
                             and iterm2.Modifier.CONTROL not in mods
                             and iterm2.Modifier.SHIFT not in mods
-                            and (ks.characters_ignoring_modifiers or "").lower() == "h"
-                        ):
+                        )
+                        if is_h and (is_ctrl_opt or is_cmd_opt):
                             await toggle_current_tab()
 
         await asyncio.gather(
@@ -265,13 +283,17 @@ def run_daemon() -> None:
             monitor_toggle_shortcut(),
         )
 
-    while True:
-        if not _iterm2_is_running():
-            time.sleep(1.5)
-            continue
-        try:
-            iterm2.run_forever(main, retry=False)
-        except KeyboardInterrupt:
-            break
-        except Exception:
-            time.sleep(2.0)
+    # Wait until iTerm2 is running, then run a single clean connection lifecycle.
+    # On iTerm2 exit/disconnect, return so launchd spawns a fresh process with a
+    # fresh asyncio event loop and fresh auth cookie.
+    while not _iterm2_is_running():
+        time.sleep(1.5)
+
+    os.environ.pop("ITERM2_COOKIE", None)
+    os.environ.pop("ITERM2_KEY", None)
+    try:
+        iterm2.run_forever(main, retry=False)
+    except KeyboardInterrupt:
+        return
+    except Exception:
+        return
