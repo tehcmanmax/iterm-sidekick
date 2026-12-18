@@ -16,7 +16,9 @@ ZSH_HOOK_FILE = CONFIG_DIR / "sidekick.zsh"
 AUTOLAUNCH_DIR = (
     Path.home() / "Library" / "Application Support" / "iTerm2" / "Scripts" / "AutoLaunch"
 )
-AUTOLAUNCH_SCRIPT = AUTOLAUNCH_DIR / "iterm_sidekick.py"
+AUTOLAUNCH_BUNDLE = AUTOLAUNCH_DIR / "iterm_sidekick"
+AUTOLAUNCH_SCRIPT = AUTOLAUNCH_BUNDLE / "iterm_sidekick" / "iterm_sidekick.py"
+LEGACY_AUTOLAUNCH_SCRIPT = AUTOLAUNCH_DIR / "iterm_sidekick.py"
 ZSHRC_PATH = Path.home() / ".zshrc"
 
 ZSHRC_START = "# >>> iterm-sidekick >>>"
@@ -113,9 +115,45 @@ def write_autolaunch_script(
     autolaunch_path: Path | None = None,
     extra_sys_path: Path | None = None,
 ) -> Path:
-    """Write the iTerm2 AutoLaunch launcher script."""
-    dest = autolaunch_path or AUTOLAUNCH_SCRIPT
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    """Write a Full-Environment iTerm2 AutoLaunch bundle so iTerm2 starts it automatically."""
+    if autolaunch_path is not None:
+        dest = autolaunch_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        # Remove legacy single-file script if present
+        LEGACY_AUTOLAUNCH_SCRIPT.unlink(missing_ok=True)
+        bundle_root = AUTOLAUNCH_BUNDLE
+        dest = AUTOLAUNCH_SCRIPT
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        # Link our isolated venv into iTerm2's expected Full-Environment layout:
+        # <bundle>/iterm2env/versions/<major.minor.micro>/bin/python3
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        versions_dir = bundle_root / "iterm2env" / "versions"
+        versions_dir.mkdir(parents=True, exist_ok=True)
+        ver_link = versions_dir / py_ver
+        venv_root = python_bin.parent.parent
+        if ver_link.is_symlink() or ver_link.exists():
+            if ver_link.is_symlink():
+                ver_link.unlink()
+            else:
+                shutil.rmtree(ver_link)
+        ver_link.symlink_to(venv_root)
+
+        setup_cfg = bundle_root / "setup.cfg"
+        setup_cfg.write_text(
+            "[metadata]\n"
+            "name = iterm_sidekick\n"
+            "version = 0.1.1\n\n"
+            "[options]\n"
+            "scripts = iterm_sidekick/iterm_sidekick.py\n"
+            "install_requires = iterm2\n"
+            "python_requires = >=3.10\n\n"
+            "[iterm2]\n"
+            "environment = >=78\n",
+            encoding="utf-8",
+        )
+
     pkg_parent = extra_sys_path or _package_root().parent
     script = (
         f"#!{python_bin}\n"
@@ -162,8 +200,10 @@ def install_all(skip_venv: bool = False) -> dict[str, str]:
 
 
 def uninstall_all() -> None:
-    """Remove AutoLaunch script and ZSH hook (keeps user sheets intact)."""
-    AUTOLAUNCH_SCRIPT.unlink(missing_ok=True)
+    """Remove AutoLaunch bundle and ZSH hook (keeps user sheets intact)."""
+    LEGACY_AUTOLAUNCH_SCRIPT.unlink(missing_ok=True)
+    if AUTOLAUNCH_BUNDLE.exists():
+        shutil.rmtree(AUTOLAUNCH_BUNDLE)
     remove_zsh_hook()
 
 

@@ -10,7 +10,7 @@ brew install iterm-sidekick
 iterm-sidekick install
 ```
 
-Restart iTerm2 (or run **Scripts > AutoLaunch > iterm_sidekick.py**) and open a new tab.
+Restart iTerm2 once. From then on `iterm-sidekick` launches automatically with the right pane open by default on every window and tab. Press `Cmd+Opt+H` to close or reopen it.
 
 ## What it does
 
