@@ -1,0 +1,10 @@
+# Active SSH Escape Sequences (press Enter first)
+~.  Force-close hung SSH session
+~?  List all SSH escape keys
+~^Z  Suspend SSH to background
+
+# Common SSH Commands
+ssh user@host  Open remote shell
+ssh -L 8080:localhost:80 host  Forward local port
+scp file user@host:/path  Copy file to remote host
+exit / Ctrl+D  Close remote session

@@ -1,0 +1,13 @@
+# Daily Workflow
+git status  Inspect modified and staged files
+git diff  View unstaged changes
+git add -p  Stage hunks interactively
+git commit -m "msg"  Commit staged changes
+git log --oneline -15  Compact recent history
+
+# Branches & Sync
+git switch -c <name>  Create and switch branch
+git switch <name>  Switch existing branch
+git pull --rebase  Update branch cleanly
+git push -u origin HEAD  Push and track branch
+git stash / pop  Shelve / restore local edits

@@ -1,0 +1,7 @@
+# Reading Manual Pages
+Space / b  Next page / previous page
+/term  Search for flag or word
+n / N  Next / previous search match
+g / G  Jump to top / bottom
+h  Show man pager help
+q  Quit manual page

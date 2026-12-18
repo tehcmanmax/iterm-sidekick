@@ -1,0 +1,11 @@
+# Inspect & Sort
+/  Search processes by name
+\  Filter processes live
+M / P / T  Sort by Memory / CPU / Time
+t  Toggle process tree view
+u  Filter by user
+
+# Actions
+k  Send signal (SIGTERM / SIGKILL)
+Space  Tag process for batch action
+q  Quit htop

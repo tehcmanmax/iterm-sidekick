@@ -1,0 +1,11 @@
+# Python REPL
+help(obj)  Show docs for any object
+dir(obj)  List attributes and methods
+type(x)  Show object type
+_  Last evaluated result
+Ctrl+D  Exit Python REPL
+
+# Quick One-Liners
+python3 -m http.server  Serve current folder on :8000
+python3 -m json.tool  Pretty-print JSON from stdin
+python3 -m venv .venv  Create virtual environment

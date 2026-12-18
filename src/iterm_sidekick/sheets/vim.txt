@@ -1,0 +1,16 @@
+# Modes
+i / a  Insert before / after cursor
+Esc  Return to Normal mode
+v / V  Visual char / line select
+
+# Save & Quit
+:w  Save file
+:q  Quit (if no unsaved changes)
+:wq  Save and quit
+:q!  Force quit without saving
+
+# Movement & Search
+gg / G  Top / bottom of file
+/word  Search forward (n next, N prev)
+u / Ctrl+r  Undo / redo
+dd / yy / p  Cut line / copy line / paste

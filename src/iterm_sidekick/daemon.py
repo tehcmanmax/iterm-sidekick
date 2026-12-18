@@ -1,0 +1,256 @@
+"""iTerm2 Python API AutoLaunch daemon for iterm-sidekick."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shlex
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .lookup import DEFAULT_SHEETS_DIR, render_context
+
+RIGHT_PANE_FRACTION = 0.30
+STATE_ROOT = Path(tempfile.gettempdir()) / "iterm-sidekick"
+
+
+@dataclass
+class PaneState:
+    main_session_id: str
+    helper_session_id: str | None = None
+    state_file: Path = field(default_factory=lambda: STATE_ROOT / "default.txt")
+    cwd: str = ""
+    job_name: str = "zsh"
+    typed_cmd: str = ""
+    last_rendered: str = ""
+    tasks: list[asyncio.Task] = field(default_factory=list)
+
+
+def _viewer_command(state_file: Path) -> str:
+    py = shlex.quote(sys.executable)
+    pkg_parent = shlex.quote(str(Path(__file__).resolve().parent.parent))
+    sf = shlex.quote(str(state_file))
+    return f"PYTHONPATH={pkg_parent} exec {py} -m iterm_sidekick.cli viewer {sf}\n"
+
+
+def _write_state(state: PaneState) -> None:
+    STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    rendered = render_context(
+        cwd=state.cwd or str(Path.home()),
+        job_name=state.job_name,
+        typed_cmd=state.typed_cmd,
+        sheets_dir=DEFAULT_SHEETS_DIR,
+    )
+    if rendered == state.last_rendered:
+        return
+    state.last_rendered = rendered
+    tmp = state.state_file.with_suffix(".tmp")
+    tmp.write_text(rendered, encoding="utf-8")
+    os.replace(tmp, state.state_file)
+
+
+async def _resize_split(main_session, helper_session) -> None:
+    try:
+        main_size = main_session.grid_size
+        helper_size = helper_session.grid_size
+        total_cols = main_size.width + helper_size.width
+        if total_cols < 40:
+            return
+        target_helper_cols = max(28, int(total_cols * RIGHT_PANE_FRACTION))
+        target_main_cols = max(20, total_cols - target_helper_cols)
+        main_session.preferred_size = type(main_size)(target_main_cols, main_size.height)
+        helper_session.preferred_size = type(helper_size)(target_helper_cols, helper_size.height)
+        tab = main_session.tab
+        if tab is not None:
+            await tab.async_update_layout()
+    except Exception:
+        pass
+
+
+def run_daemon() -> None:
+    """Entry point invoked by iTerm2's AutoLaunch script."""
+    import iterm2
+
+    STATE_ROOT.mkdir(parents=True, exist_ok=True)
+
+    async def main(connection: iterm2.Connection) -> None:
+        app = await iterm2.async_get_app(connection)
+        pairs: dict[str, PaneState] = {}  # main_session_id -> PaneState
+        helper_ids: set[str] = set()
+        disabled_tabs: set[str] = set()
+
+        async def open_helper_for(main_session: iterm2.Session) -> None:
+            sid = main_session.session_id
+            if sid in helper_ids or sid in pairs:
+                return
+            tab = main_session.tab
+            if tab is not None and tab.tab_id in disabled_tabs:
+                return
+
+            state_file = STATE_ROOT / f"pane-{sid}.txt"
+            cwd = (
+                await main_session.async_get_variable("user.sidekick_cwd")
+                or await main_session.async_get_variable("path")
+                or str(Path.home())
+            )
+            job = await main_session.async_get_variable("jobName") or "zsh"
+            typed = await main_session.async_get_variable("user.sidekick_cmd") or ""
+
+            state = PaneState(
+                main_session_id=sid,
+                state_file=state_file,
+                cwd=str(cwd),
+                job_name=str(job),
+                typed_cmd=str(typed),
+            )
+            pairs[sid] = state
+            _write_state(state)
+
+            try:
+                helper = await main_session.async_split_pane(vertical=True)
+            except Exception:
+                pairs.pop(sid, None)
+                return
+
+            state.helper_session_id = helper.session_id
+            helper_ids.add(helper.session_id)
+
+            await _resize_split(main_session, helper)
+            await helper.async_send_text(_viewer_command(state_file))
+            # Keep keyboard focus in the main left pane
+            await main_session.async_activate()
+
+            # Attach VariableMonitors for path, jobName, user.sidekick_cwd, user.sidekick_cmd
+            async def watch_var(var_name: str, attr: str) -> None:
+                try:
+                    async with iterm2.VariableMonitor(
+                        connection,
+                        iterm2.VariableScopes.SESSION,
+                        var_name,
+                        sid,
+                    ) as mon:
+                        while sid in pairs:
+                            val = await mon.async_get()
+                            setattr(state, attr, "" if val is None else str(val))
+                            _write_state(state)
+                except Exception:
+                    pass
+
+            state.tasks = [
+                asyncio.create_task(watch_var("path", "cwd")),
+                asyncio.create_task(watch_var("user.sidekick_cwd", "cwd")),
+                asyncio.create_task(watch_var("jobName", "job_name")),
+                asyncio.create_task(watch_var("user.sidekick_cmd", "typed_cmd")),
+            ]
+
+        async def close_helper_for(main_sid: str) -> None:
+            state = pairs.pop(main_sid, None)
+            if state is None:
+                return
+            for task in state.tasks:
+                task.cancel()
+            if state.helper_session_id:
+                helper_ids.discard(state.helper_session_id)
+                helper = app.get_session_by_id(state.helper_session_id)
+                if helper is not None:
+                    try:
+                        await helper.async_close(force=True)
+                    except Exception:
+                        pass
+            try:
+                state.state_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        async def toggle_current_tab() -> None:
+            window = app.current_terminal_window
+            if window is None or window.current_tab is None:
+                return
+            tab = window.current_tab
+            session = tab.current_session
+            if session is None:
+                return
+            # Find the main session in this tab
+            main_sid = None
+            for s in tab.sessions:
+                if s.session_id in pairs:
+                    main_sid = s.session_id
+                    break
+            if main_sid is not None:
+                disabled_tabs.add(tab.tab_id)
+                await close_helper_for(main_sid)
+            else:
+                disabled_tabs.discard(tab.tab_id)
+                target = session
+                if target.session_id in helper_ids:
+                    for s in tab.sessions:
+                        if s.session_id not in helper_ids:
+                            target = s
+                            break
+                await open_helper_for(target)
+
+        # Attach to existing tabs on startup if they have a single pane
+        for window in app.terminal_windows:
+            for tab in window.tabs:
+                if len(tab.sessions) == 1:
+                    await open_helper_for(tab.sessions[0])
+
+        async def monitor_new_sessions() -> None:
+            async with iterm2.NewSessionMonitor(connection) as mon:
+                while True:
+                    session_id = await mon.async_get()
+                    if session_id in helper_ids or session_id in pairs:
+                        continue
+                    session = app.get_session_by_id(session_id)
+                    if session is None:
+                        continue
+                    # Only auto-split when a tab starts fresh (1 pane)
+                    tab = session.tab
+                    if tab is not None and len(tab.sessions) == 1:
+                        await open_helper_for(session)
+
+        async def monitor_terminations() -> None:
+            async with iterm2.SessionTerminationMonitor(connection) as mon:
+                while True:
+                    session_id = await mon.async_get()
+                    if session_id in pairs:
+                        await close_helper_for(session_id)
+                    elif session_id in helper_ids:
+                        helper_ids.discard(session_id)
+                        for m_sid, st in list(pairs.items()):
+                            if st.helper_session_id == session_id:
+                                st.helper_session_id = None
+                                for task in st.tasks:
+                                    task.cancel()
+                                pairs.pop(m_sid, None)
+                                break
+
+        async def monitor_toggle_shortcut() -> None:
+            # Intercept Cmd+Opt+H to toggle the helper pane cleanly
+            pattern = iterm2.KeystrokePattern()
+            pattern.required_modifiers = [iterm2.Modifier.COMMAND, iterm2.Modifier.OPTION]
+            pattern.forbidden_modifiers = [iterm2.Modifier.CONTROL, iterm2.Modifier.SHIFT]
+            pattern.characters_ignoring_modifiers = ["h", "H"]
+            async with iterm2.KeystrokeFilter(connection, [pattern]):
+                async with iterm2.KeystrokeMonitor(connection) as mon:
+                    while True:
+                        ks = await mon.async_get()
+                        mods = set(ks.modifiers)
+                        if (
+                            iterm2.Modifier.COMMAND in mods
+                            and iterm2.Modifier.OPTION in mods
+                            and iterm2.Modifier.CONTROL not in mods
+                            and iterm2.Modifier.SHIFT not in mods
+                            and (ks.characters_ignoring_modifiers or "").lower() == "h"
+                        ):
+                            await toggle_current_tab()
+
+        await asyncio.gather(
+            monitor_new_sessions(),
+            monitor_terminations(),
+            monitor_toggle_shortcut(),
+        )
+
+    iterm2.run_forever(main)

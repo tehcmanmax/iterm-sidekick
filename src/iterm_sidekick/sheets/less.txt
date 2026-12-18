@@ -1,0 +1,11 @@
+# Navigation
+Space / b  Page down / page up
+j / k  Scroll down / up one line
+g / G  Jump to top / bottom
+
+# Search & Follow
+/text  Search forward (n next, N prev)
+?text  Search backward
+&text  Show only matching lines
+F  Follow live output (Ctrl+C stops)
+q  Quit less
