@@ -277,17 +277,28 @@ def run_daemon() -> None:
                         if is_h and (is_ctrl_opt or is_cmd_opt):
                             await toggle_current_tab()
 
+        async def watch_connection_alive() -> None:
+            # iterm2.run_forever leaves monitors hanging when the websocket dies.
+            # Exit cleanly on disconnect so launchd respawns a fresh connection.
+            while True:
+                await asyncio.sleep(1.5)
+                ws = getattr(connection, "websocket", None)
+                if ws is None or getattr(ws, "closed", False) or not _iterm2_is_running():
+                    os._exit(0)
+
         await asyncio.gather(
             monitor_new_sessions(),
             monitor_terminations(),
             monitor_toggle_shortcut(),
+            watch_connection_alive(),
         )
 
     # Wait until iTerm2 is running, then run a single clean connection lifecycle.
-    # On iTerm2 exit/disconnect, return so launchd spawns a fresh process with a
+    # On iTerm2 exit/disconnect, exit so launchd spawns a fresh process with a
     # fresh asyncio event loop and fresh auth cookie.
     while not _iterm2_is_running():
         time.sleep(1.5)
+    time.sleep(0.8)
 
     os.environ.pop("ITERM2_COOKIE", None)
     os.environ.pop("ITERM2_KEY", None)
