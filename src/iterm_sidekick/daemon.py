@@ -53,17 +53,26 @@ def _write_state(state: PaneState) -> None:
     os.replace(tmp, state.state_file)
 
 
-async def _resize_split(main_session, helper_session) -> None:
+async def _resize_split(app, main_sid: str, helper_sid: str) -> None:
+    import iterm2
+
     try:
+        # Wait briefly so iTerm2 and window managers (like AeroSpace) finish layout
+        await asyncio.sleep(0.2)
+        await app.async_refresh()
+        main_session = app.get_session_by_id(main_sid)
+        helper_session = app.get_session_by_id(helper_sid)
+        if main_session is None or helper_session is None:
+            return
         main_size = main_session.grid_size
         helper_size = helper_session.grid_size
         total_cols = main_size.width + helper_size.width
         if total_cols < 40:
             return
-        target_helper_cols = max(28, int(total_cols * RIGHT_PANE_FRACTION))
+        target_helper_cols = max(32, int(total_cols * RIGHT_PANE_FRACTION))
         target_main_cols = max(20, total_cols - target_helper_cols)
-        main_session.preferred_size = type(main_size)(target_main_cols, main_size.height)
-        helper_session.preferred_size = type(helper_size)(target_helper_cols, helper_size.height)
+        main_session.preferred_size = iterm2.util.Size(target_main_cols, main_size.height)
+        helper_session.preferred_size = iterm2.util.Size(target_helper_cols, helper_size.height)
         tab = main_session.tab
         if tab is not None:
             await tab.async_update_layout()
@@ -129,7 +138,7 @@ def run_daemon() -> None:
             state.helper_session_id = helper.session_id
             helper_ids.add(helper.session_id)
 
-            await _resize_split(main_session, helper)
+            await _resize_split(app, sid, helper.session_id)
             await helper.async_send_text(_viewer_command(state_file))
             # Keep keyboard focus in the main left pane
             await main_session.async_activate()
