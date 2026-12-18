@@ -1,18 +1,21 @@
-"""Tests for installer helpers (sheets seeding, zshrc idempotency, autolaunch script)."""
+"""Tests for installer helpers (sheets seeding, zshrc idempotency, LaunchAgent)."""
 
 from __future__ import annotations
 
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
 
 from iterm_sidekick.installer import (
+    LAUNCH_AGENT_LABEL,
     ZSHRC_END,
     ZSHRC_START,
     install_zsh_hook,
     remove_zsh_hook,
     seed_sheets,
-    write_autolaunch_script,
+    write_daemon_script,
+    write_launch_agent,
 )
 
 
@@ -48,14 +51,24 @@ class TestInstaller(unittest.TestCase):
             self.assertIn("export FOO=1", cleaned)
             self.assertFalse(hook.exists())
 
-    def test_write_autolaunch_script(self) -> None:
+    def test_write_daemon_script_and_launch_agent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "AutoLaunch" / "iterm_sidekick.py"
+            root = Path(tmp)
+            script = root / "run_daemon.py"
+            plist = root / f"{LAUNCH_AGENT_LABEL}.plist"
             py = Path("/opt/homebrew/bin/python3")
-            write_autolaunch_script(py, autolaunch_path=dest)
-            content = dest.read_text(encoding="utf-8")
+
+            write_daemon_script(py, script_path=script)
+            content = script.read_text(encoding="utf-8")
             self.assertTrue(content.startswith("#!/opt/homebrew/bin/python3\n"))
             self.assertIn("run_daemon()", content)
+
+            write_launch_agent(py, script, plist_path=plist)
+            data = plistlib.loads(plist.read_bytes())
+            self.assertEqual(data["Label"], LAUNCH_AGENT_LABEL)
+            self.assertTrue(data["RunAtLoad"])
+            self.assertTrue(data["KeepAlive"])
+            self.assertEqual(data["ProgramArguments"], [str(py), str(script)])
 
 
 if __name__ == "__main__":

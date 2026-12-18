@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.resources
+import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -13,14 +15,20 @@ from .lookup import DEFAULT_SHEETS_DIR
 CONFIG_DIR = Path.home() / ".config" / "iterm-sidekick"
 VENV_DIR = CONFIG_DIR / "venv"
 ZSH_HOOK_FILE = CONFIG_DIR / "sidekick.zsh"
-AUTOLAUNCH_DIR = (
+DAEMON_SCRIPT = CONFIG_DIR / "run_daemon.py"
+LOG_DIR = Path.home() / "Library" / "Logs" / "iterm-sidekick"
+
+LAUNCH_AGENT_LABEL = "com.tehcmanmax.iterm-sidekick"
+LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
+LAUNCH_AGENT_PLIST = LAUNCH_AGENTS_DIR / f"{LAUNCH_AGENT_LABEL}.plist"
+
+LEGACY_AUTOLAUNCH_DIR = (
     Path.home() / "Library" / "Application Support" / "iTerm2" / "Scripts" / "AutoLaunch"
 )
-AUTOLAUNCH_BUNDLE = AUTOLAUNCH_DIR / "iterm_sidekick"
-AUTOLAUNCH_SCRIPT = AUTOLAUNCH_BUNDLE / "iterm_sidekick" / "iterm_sidekick.py"
-LEGACY_AUTOLAUNCH_SCRIPT = AUTOLAUNCH_DIR / "iterm_sidekick.py"
-ZSHRC_PATH = Path.home() / ".zshrc"
+LEGACY_AUTOLAUNCH_BUNDLE = LEGACY_AUTOLAUNCH_DIR / "iterm_sidekick"
+LEGACY_AUTOLAUNCH_SCRIPT = LEGACY_AUTOLAUNCH_DIR / "iterm_sidekick.py"
 
+ZSHRC_PATH = Path.home() / ".zshrc"
 ZSHRC_START = "# >>> iterm-sidekick >>>"
 ZSHRC_END = "# <<< iterm-sidekick <<<"
 
@@ -96,7 +104,6 @@ def ensure_iterm2_venv(venv_dir: Path | None = None) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run([sys.executable, "-m", "venv", str(target)], check=True)
 
-    # Check if iterm2 is already importable inside the venv
     probe = subprocess.run(
         [str(venv_py), "-c", "import iterm2"],
         capture_output=True,
@@ -110,54 +117,18 @@ def ensure_iterm2_venv(venv_dir: Path | None = None) -> Path:
     return venv_py
 
 
-def write_autolaunch_script(
+def write_daemon_script(
     python_bin: Path,
-    autolaunch_path: Path | None = None,
+    script_path: Path | None = None,
     extra_sys_path: Path | None = None,
 ) -> Path:
-    """Write a Full-Environment iTerm2 AutoLaunch bundle so iTerm2 starts it automatically."""
-    if autolaunch_path is not None:
-        dest = autolaunch_path
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        # Remove legacy single-file script if present
-        LEGACY_AUTOLAUNCH_SCRIPT.unlink(missing_ok=True)
-        bundle_root = AUTOLAUNCH_BUNDLE
-        dest = AUTOLAUNCH_SCRIPT
-        dest.parent.mkdir(parents=True, exist_ok=True)
-
-        # Link our isolated venv into iTerm2's expected Full-Environment layout:
-        # <bundle>/iterm2env/versions/<major.minor.micro>/bin/python3
-        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-        versions_dir = bundle_root / "iterm2env" / "versions"
-        versions_dir.mkdir(parents=True, exist_ok=True)
-        ver_link = versions_dir / py_ver
-        venv_root = python_bin.parent.parent
-        if ver_link.is_symlink() or ver_link.exists():
-            if ver_link.is_symlink():
-                ver_link.unlink()
-            else:
-                shutil.rmtree(ver_link)
-        ver_link.symlink_to(venv_root)
-
-        setup_cfg = bundle_root / "setup.cfg"
-        setup_cfg.write_text(
-            "[metadata]\n"
-            "name = iterm_sidekick\n"
-            "version = 0.1.1\n\n"
-            "[options]\n"
-            "scripts = iterm_sidekick/iterm_sidekick.py\n"
-            "install_requires = iterm2\n"
-            "python_requires = >=3.10\n\n"
-            "[iterm2]\n"
-            "environment = >=78\n",
-            encoding="utf-8",
-        )
-
+    """Write the standalone daemon runner script."""
+    dest = script_path or DAEMON_SCRIPT
+    dest.parent.mkdir(parents=True, exist_ok=True)
     pkg_parent = extra_sys_path or _package_root().parent
     script = (
         f"#!{python_bin}\n"
-        '"""AutoLaunch entry point for iterm-sidekick."""\n\n'
+        '"""Background daemon entry point for iterm-sidekick."""\n\n'
         "import sys\n\n"
         f"sys.path.insert(0, {str(pkg_parent)!r})\n\n"
         "from iterm_sidekick.daemon import run_daemon\n\n"
@@ -167,6 +138,74 @@ def write_autolaunch_script(
     dest.write_text(script, encoding="utf-8")
     dest.chmod(0o755)
     return dest
+
+
+def write_launch_agent(
+    python_bin: Path,
+    daemon_script: Path,
+    plist_path: Path | None = None,
+) -> Path:
+    """Write the macOS LaunchAgent plist so iterm-sidekick starts automatically."""
+    dest = plist_path or LAUNCH_AGENT_PLIST
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    plist_data = {
+        "Label": LAUNCH_AGENT_LABEL,
+        "ProgramArguments": [str(python_bin), str(daemon_script)],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "StandardOutPath": str(LOG_DIR / "stdout.log"),
+        "StandardErrorPath": str(LOG_DIR / "stderr.log"),
+        "EnvironmentVariables": {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        },
+    }
+    dest.write_bytes(plistlib.dumps(plist_data))
+    return dest
+
+
+def _launchctl_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def reload_launch_agent(plist_path: Path | None = None) -> bool:
+    """Load (or reload) the LaunchAgent via launchctl so it runs immediately."""
+    launchctl = shutil.which("launchctl")
+    if not launchctl:
+        return False
+    plist = plist_path or LAUNCH_AGENT_PLIST
+    domain = _launchctl_domain()
+    subprocess.run(
+        [launchctl, "bootout", f"{domain}/{LAUNCH_AGENT_LABEL}"],
+        capture_output=True,
+        check=False,
+    )
+    res = subprocess.run(
+        [launchctl, "bootstrap", domain, str(plist)],
+        capture_output=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def unload_launch_agent() -> None:
+    """Stop and unload the LaunchAgent if running."""
+    launchctl = shutil.which("launchctl")
+    if not launchctl:
+        return
+    subprocess.run(
+        [launchctl, "bootout", f"{_launchctl_domain()}/{LAUNCH_AGENT_LABEL}"],
+        capture_output=True,
+        check=False,
+    )
+
+
+def _cleanup_legacy_autolaunch() -> None:
+    """Remove older Scripts/AutoLaunch artifacts so iTerm2 never prompts for iterm2env."""
+    LEGACY_AUTOLAUNCH_SCRIPT.unlink(missing_ok=True)
+    if LEGACY_AUTOLAUNCH_BUNDLE.exists():
+        shutil.rmtree(LEGACY_AUTOLAUNCH_BUNDLE)
 
 
 def enable_iterm2_api() -> bool:
@@ -183,27 +222,32 @@ def enable_iterm2_api() -> bool:
 
 
 def install_all(skip_venv: bool = False) -> dict[str, str]:
-    """Run full installation: sheets, ZSH hook, iTerm2 API, venv, AutoLaunch script."""
+    """Run full installation: sheets, ZSH hook, iTerm2 API, venv, LaunchAgent."""
+    _cleanup_legacy_autolaunch()
     seeded = seed_sheets()
     hook_path = install_zsh_hook()
     api_ok = enable_iterm2_api()
     py_bin = Path(sys.executable) if skip_venv else ensure_iterm2_venv()
-    script_path = write_autolaunch_script(py_bin)
+    script_path = write_daemon_script(py_bin)
+    plist_path = write_launch_agent(py_bin, script_path)
+    agent_ok = reload_launch_agent(plist_path)
     return {
         "sheets_dir": str(DEFAULT_SHEETS_DIR),
         "sheets_seeded": str(len(seeded)),
         "zsh_hook": str(hook_path),
-        "autolaunch": str(script_path),
+        "launch_agent": str(plist_path),
+        "daemon_running": "yes" if agent_ok else "no",
         "python": str(py_bin),
         "api_enabled": "yes" if api_ok else "no",
     }
 
 
 def uninstall_all() -> None:
-    """Remove AutoLaunch bundle and ZSH hook (keeps user sheets intact)."""
-    LEGACY_AUTOLAUNCH_SCRIPT.unlink(missing_ok=True)
-    if AUTOLAUNCH_BUNDLE.exists():
-        shutil.rmtree(AUTOLAUNCH_BUNDLE)
+    """Stop and remove LaunchAgent, daemon script, and ZSH hook (keeps user sheets)."""
+    unload_launch_agent()
+    LAUNCH_AGENT_PLIST.unlink(missing_ok=True)
+    DAEMON_SCRIPT.unlink(missing_ok=True)
+    _cleanup_legacy_autolaunch()
     remove_zsh_hook()
 
 
@@ -221,6 +265,20 @@ def get_status() -> dict[str, str]:
         if res.returncode == 0:
             api_val = "enabled" if res.stdout.strip() == "1" else "disabled"
 
+    agent_state = "missing"
+    if LAUNCH_AGENT_PLIST.is_file():
+        launchctl = shutil.which("launchctl")
+        if launchctl:
+            res = subprocess.run(
+                [launchctl, "print", f"{_launchctl_domain()}/{LAUNCH_AGENT_LABEL}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            agent_state = "running" if res.returncode == 0 else "installed (not loaded)"
+        else:
+            agent_state = "installed"
+
     sheet_count = (
         len(list(DEFAULT_SHEETS_DIR.glob("*.txt"))) + len(list(DEFAULT_SHEETS_DIR.glob("*.md")))
         if DEFAULT_SHEETS_DIR.is_dir()
@@ -228,7 +286,7 @@ def get_status() -> dict[str, str]:
     )
     return {
         "iterm2_api": api_val,
-        "autolaunch_script": "installed" if AUTOLAUNCH_SCRIPT.is_file() else "missing",
+        "launch_agent": agent_state,
         "zsh_hook": "installed" if ZSH_HOOK_FILE.is_file() else "missing",
         "tldr": shutil.which("tldr") or "missing (install with: brew install tealdeer)",
         "sheets_dir": f"{DEFAULT_SHEETS_DIR} ({sheet_count} sheets)",

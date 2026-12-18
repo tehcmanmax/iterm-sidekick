@@ -52,8 +52,9 @@ def main(argv: list[str] | None = None) -> int:
         print("iterm-sidekick installed:")
         for key, val in info.items():
             print(f"  {key}: {val}")
-        print("\nNext step: restart iTerm2 once. From then on iterm-sidekick launches automatically with the right pane open.")
-        print("Use Cmd+Opt+H to close or reopen the right pane.")
+        print("\niterm-sidekick is now running automatically in the background.")
+        print("Every new iTerm2 window and tab opens with the right pane visible by default.")
+        print("Press Cmd+Opt+H to close or reopen it.")
         return 0
 
     if args.command == "uninstall":

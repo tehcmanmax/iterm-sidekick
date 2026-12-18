@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -69,8 +71,18 @@ async def _resize_split(main_session, helper_session) -> None:
         pass
 
 
+def _iterm2_is_running() -> bool:
+    res = subprocess.run(
+        ["/usr/bin/pgrep", "-x", "iTerm2"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def run_daemon() -> None:
-    """Entry point invoked by iTerm2's AutoLaunch script."""
+    """Entry point invoked by the LaunchAgent daemon. Reconnects whenever iTerm2 starts."""
     import iterm2
 
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
@@ -253,4 +265,13 @@ def run_daemon() -> None:
             monitor_toggle_shortcut(),
         )
 
-    iterm2.run_forever(main)
+    while True:
+        if not _iterm2_is_running():
+            time.sleep(1.5)
+            continue
+        try:
+            iterm2.run_forever(main, retry=False)
+        except KeyboardInterrupt:
+            break
+        except Exception:
+            time.sleep(2.0)
