@@ -48,7 +48,16 @@ UNSAFE_HELP_COMMANDS = frozenset(
     }
 )
 
+# Commands where `<cmd> <subcmd> --help` opens a pager/manpage; use `-h` instead
+SUBCOMMAND_SHORT_HELP_COMMANDS = frozenset({"git"})
+
 _VALID_CMD_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CMD_HEADING_RE = re.compile(r"\b(sub)?commands?\b", re.IGNORECASE)
+_CMD_ENTRY_SPACES_RE = re.compile(
+    r"^(\s+)([A-Za-z0-9][A-Za-z0-9._*:-]*(?:,\s*[A-Za-z0-9._-]+)*)\s{2,}(.+)$"
+)
+_CMD_ENTRY_COLON_RE = re.compile(r"^(\s+)([A-Za-z0-9][A-Za-z0-9._*-]*):\s+(.+)$")
 
 
 def normalize_command(name: str | None) -> str:
@@ -60,6 +69,22 @@ def normalize_command(name: str | None) -> str:
     if cleaned.startswith("-"):
         cleaned = cleaned[1:]
     return cleaned
+
+
+def parse_command_tokens(raw: str | None) -> tuple[str, str | None]:
+    """Extract (base_command, optional_subcommand) from a typed command string."""
+    if not raw or not raw.strip():
+        return "", None
+    tokens = raw.strip().split()
+    cmd = normalize_command(tokens[0])
+    if not cmd:
+        return "", None
+    subcmd: str | None = None
+    if len(tokens) >= 2:
+        candidate = tokens[1]
+        if not candidate.startswith("-") and _VALID_CMD_RE.match(candidate):
+            subcmd = candidate
+    return cmd, subcmd
 
 
 def is_shell(job_name: str | None) -> bool:
@@ -109,14 +134,108 @@ def _style_sheet(title: str, raw_text: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def _is_command_section_heading(line: str) -> str | None:
+    """Return section title if line starts a commands/subcommands section in --help."""
+    if not line or line[0].isspace():
+        return None
+    stripped = line.strip()
+    if len(stripped) > 60:
+        return None
+    is_colon_heading = stripped.endswith(":")
+    is_upper_heading = stripped.isupper() and any(ch.isalpha() for ch in stripped)
+    if not (is_colon_heading or is_upper_heading):
+        return None
+    title = stripped.rstrip(":").strip()
+    lower = title.lower()
+    if lower.startswith(("use ", "usage", "run ", "see ", "try ", "for ")):
+        return None
+    if not _CMD_HEADING_RE.search(lower):
+        return None
+    return title
+
+
+def extract_help_commands(raw_help: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Parse command sections (e.g. 'Available Commands:') from --help output."""
+    clean = _ANSI_RE.sub("", raw_help)
+    sections: list[tuple[str, list[tuple[str, str]]]] = []
+    current_title: str | None = None
+    current_entries: list[tuple[str, str]] = []
+    entry_indent: int | None = None
+
+    def flush() -> None:
+        nonlocal current_title, current_entries, entry_indent
+        if current_title and current_entries:
+            sections.append((current_title, current_entries))
+        current_title = None
+        current_entries = []
+        entry_indent = None
+
+    for raw_line in clean.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            flush()
+            continue
+
+        if current_title is not None:
+            if not line[0].isspace():
+                flush()
+                heading = _is_command_section_heading(line)
+                if heading:
+                    current_title = heading
+                continue
+
+            match = _CMD_ENTRY_SPACES_RE.match(line) or _CMD_ENTRY_COLON_RE.match(line)
+            if not match:
+                continue
+            indent = len(match.group(1))
+            if entry_indent is None:
+                entry_indent = indent
+            elif indent > entry_indent + 2:
+                # Continuation line for a wrapped description
+                continue
+            name = match.group(2).strip().rstrip(":*")
+            desc = match.group(3).strip()
+            if name and desc:
+                current_entries.append((name, desc))
+            continue
+
+        heading = _is_command_section_heading(line)
+        if heading:
+            current_title = heading
+
+    flush()
+    return sections
+
+
+def _format_help_commands(sections: list[tuple[str, list[tuple[str, str]]]]) -> str:
+    """Format parsed --help command sections with readable ANSI styling."""
+    bold = "\033[1m"
+    yellow = "\033[33m"
+    dim = "\033[2m"
+    reset = "\033[0m"
+
+    out: list[str] = []
+    for title, entries in sections:
+        if out:
+            out.append("")
+        out.append(f"{bold}{yellow}{title}{reset}")
+        pad = min(max(len(name) for name, _ in entries), 14)
+        for name, desc in entries:
+            out.append(f"  {bold}{name:<{pad}}{reset}  {dim}{desc}{reset}")
+    return "\n".join(out) + "\n"
+
+
 @lru_cache(maxsize=128)
-def _lookup_tldr(command: str) -> str | None:
+def _lookup_tldr(command: str, subcommand: str | None = None) -> str | None:
     tldr_bin = shutil.which("tldr")
     if not tldr_bin:
         return None
+    argv = [tldr_bin, "--color", "always", command]
+    if subcommand:
+        argv.append(subcommand)
     try:
         proc = subprocess.run(
-            [tldr_bin, "--color", "always", command],
+            argv,
             capture_output=True,
             text=True,
             timeout=2.0,
@@ -131,24 +250,74 @@ def _lookup_tldr(command: str) -> str | None:
 
 
 @lru_cache(maxsize=128)
-def _lookup_help(command: str, max_lines: int = 55) -> str | None:
+def _run_help(command: str, subcommand: str | None = None) -> str | None:
     if command in UNSAFE_HELP_COMMANDS or not _VALID_CMD_RE.match(command):
+        return None
+    if subcommand and (subcommand.startswith("-") or not _VALID_CMD_RE.match(subcommand)):
         return None
     exe = shutil.which(command)
     if not exe:
         return None
+    help_flag = "-h" if (subcommand and command in SUBCOMMAND_SHORT_HELP_COMMANDS) else "--help"
+    argv = [exe, subcommand, help_flag] if subcommand else [exe, help_flag]
+    env = {
+        **os.environ,
+        "PAGER": "cat",
+        "GIT_PAGER": "cat",
+        "MANPAGER": "cat",
+        "NO_COLOR": "1",
+    }
     try:
         proc = subprocess.run(
-            [exe, "--help"],
+            argv,
             capture_output=True,
             text=True,
             timeout=1.5,
             stdin=subprocess.DEVNULL,
+            env=env,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     raw = (proc.stdout or proc.stderr or "").strip()
+    if not raw:
+        return None
+    if subcommand and proc.returncode != 0:
+        first_line = raw.splitlines()[0].strip().lower()
+        if "usage:" not in raw.lower() or first_line.startswith(
+            ("error:", "unknown ", "invalid ", "unrecognized ")
+        ):
+            return None
+    return raw
+
+
+def _lookup_help_commands(
+    command: str, subcommand: str | None = None
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    raw = _run_help(command, subcommand)
+    if not raw:
+        return []
+    return extract_help_commands(raw)
+
+
+def _known_help_subcommands(command: str) -> frozenset[str]:
+    names: set[str] = set()
+    for _, entries in _lookup_help_commands(command):
+        for raw_name, _ in entries:
+            for part in raw_name.split(","):
+                cleaned = part.strip().rstrip(":*")
+                if cleaned and _VALID_CMD_RE.match(cleaned):
+                    names.add(cleaned)
+    return frozenset(names)
+
+
+def _lookup_help(
+    command: str,
+    subcommand: str | None = None,
+    max_lines: int = 55,
+    source_label: str = "",
+) -> str | None:
+    raw = _run_help(command, subcommand)
     if not raw:
         return None
     lines = [line.rstrip() for line in raw.splitlines()]
@@ -163,14 +332,34 @@ def _lookup_help(command: str, max_lines: int = 55) -> str | None:
         prev_blank = blank
     truncated = len(compact) > max_lines
     shown = compact[:max_lines]
+    display = f"{command} {subcommand}" if subcommand else command
     if truncated:
-        shown.append(f"\n... (trimmed to {max_lines} lines; run `{command} --help` for all)")
+        shown.append(f"\n... (trimmed to {max_lines} lines; run `{display} --help` for all)")
     bold = "\033[1m"
     cyan = "\033[36m"
     dim = "\033[2m"
     reset = "\033[0m"
-    header = f"{bold}{cyan}{command} --help{reset}\n{dim}{'─' * 36}{reset}\n"
+    title = f"{display} ({source_label} · --help)" if source_label else f"{display} --help"
+    header = f"{bold}{cyan}{title}{reset}\n{dim}{'─' * 36}{reset}\n"
     return header + "\n".join(shown) + "\n"
+
+
+def _render_tldr_with_help(
+    display: str,
+    tldr_out: str,
+    help_sections: list[tuple[str, list[tuple[str, str]]]],
+    source_label: str = "",
+) -> str:
+    bold = "\033[1m"
+    cyan = "\033[36m"
+    dim = "\033[2m"
+    reset = "\033[0m"
+    suffix = "tldr + help" if help_sections else "tldr"
+    title = f"{display} ({source_label} · {suffix})" if source_label else f"{display} ({suffix})"
+    body = tldr_out
+    if help_sections:
+        body = f"{tldr_out.rstrip()}\n\n{_format_help_commands(help_sections)}"
+    return f"{bold}{cyan}{title}{reset}\n{dim}{'─' * 36}{reset}\n{body}"
 
 
 def render_command_help(
@@ -178,10 +367,32 @@ def render_command_help(
     sheets_dir: Path | None = None,
     source_label: str = "",
 ) -> str | None:
-    """Resolve help for a single command: custom sheet -> tldr -> trimmed --help."""
-    cmd = normalize_command(command)
+    """Resolve help for a command (or command + subcommand):
+    custom sheet -> tldr (+ --help available commands) -> trimmed --help.
+    """
+    cmd, subcmd = parse_command_tokens(command)
     if not cmd:
         return None
+
+    # Subcommand resolution (e.g. "ollama stop", "docker compose")
+    if subcmd:
+        known_subcmds = _known_help_subcommands(cmd)
+        if subcmd in known_subcmds:
+            sub_tldr = _lookup_tldr(cmd, subcmd)
+            sub_sections = _lookup_help_commands(cmd, subcmd)
+            if sub_tldr:
+                return _render_tldr_with_help(
+                    f"{cmd} {subcmd}", sub_tldr, sub_sections, source_label=source_label
+                )
+            sub_help = _lookup_help(cmd, subcmd, source_label=source_label)
+            if sub_help:
+                return sub_help
+        elif not known_subcmds:
+            sub_tldr = _lookup_tldr(cmd, subcmd)
+            if sub_tldr:
+                return _render_tldr_with_help(
+                    f"{cmd} {subcmd}", sub_tldr, [], source_label=source_label
+                )
 
     sheet = find_sheet(cmd, sheets_dir=sheets_dir)
     if sheet is not None:
@@ -190,14 +401,10 @@ def render_command_help(
 
     tldr_out = _lookup_tldr(cmd)
     if tldr_out:
-        bold = "\033[1m"
-        cyan = "\033[36m"
-        dim = "\033[2m"
-        reset = "\033[0m"
-        title = f"{cmd} ({source_label} · tldr)" if source_label else f"{cmd} (tldr)"
-        return f"{bold}{cyan}{title}{reset}\n{dim}{'─' * 36}{reset}\n{tldr_out}"
+        help_sections = _lookup_help_commands(cmd)
+        return _render_tldr_with_help(cmd, tldr_out, help_sections, source_label=source_label)
 
-    help_out = _lookup_help(cmd)
+    help_out = _lookup_help(cmd, source_label=source_label)
     if help_out:
         return help_out
 

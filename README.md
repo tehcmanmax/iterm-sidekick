@@ -23,9 +23,10 @@ iterm-sidekick install
 
 ## Lookup order
 
-1. Custom plain-text sheets in `~/.config/iterm-helper/sheets/<name>.txt` (or `.md`)
-2. `tldr` (`tealdeer`, installed as a Homebrew dependency)
-3. Trimmed `<command> --help` output (for safe non-interactive commands)
+1. Subcommand help when typing `<command> <subcommand>` (e.g. `ollama stop`, `gh pr`), resolved via `tldr` and `<command> <subcommand> --help`
+2. Custom plain-text sheets in `~/.config/iterm-helper/sheets/<name>.txt` (or `.md`)
+3. `tldr` (`tealdeer`, installed as a Homebrew dependency) plus any `Available Commands` sections parsed from `<command> --help`
+4. Trimmed `<command> --help` output (for safe non-interactive commands)
 
 ## Customizing cheatsheets
 

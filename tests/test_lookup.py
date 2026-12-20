@@ -7,7 +7,59 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from iterm_sidekick.lookup import is_shell, normalize_command, render_context
+from iterm_sidekick.lookup import (
+    extract_help_commands,
+    is_shell,
+    normalize_command,
+    parse_command_tokens,
+    render_context,
+)
+
+OLLAMA_HELP = """\
+Large language model runner
+
+Usage:
+  ollama [flags]
+  ollama [command]
+
+Available Commands:
+  serve       Start Ollama
+  create      Create a model
+  show        Show information for a model
+  run         Run a model
+  stop        Stop a running model
+  pull        Pull a model from a registry
+  push        Push a model to a registry
+  list        List models
+  ps          List running models
+  rm          Remove a model
+  help        Help about any command
+
+Flags:
+  -h, --help  help for ollama
+"""
+
+OLLAMA_STOP_HELP = """\
+Stop a running model
+
+Usage:
+  ollama stop MODEL [flags]
+
+Flags:
+  -h, --help   help for stop
+"""
+
+GH_HELP = """\
+Work seamlessly with GitHub from the command line.
+
+CORE COMMANDS
+  auth:        Authenticate gh and git with GitHub
+  pr:          Manage pull requests
+  repo:        Manage repositories
+
+ADDITIONAL COMMANDS
+  api:         Make an authenticated GitHub API request
+"""
 
 
 class TestLookup(unittest.TestCase):
@@ -15,6 +67,33 @@ class TestLookup(unittest.TestCase):
         self.assertEqual(normalize_command("/usr/bin/vim -u NONE"), "vim")
         self.assertEqual(normalize_command("-zsh"), "zsh")
         self.assertEqual(normalize_command(""), "")
+
+    def test_parse_command_tokens(self) -> None:
+        self.assertEqual(parse_command_tokens("ollama"), ("ollama", None))
+        self.assertEqual(parse_command_tokens("ollama stop"), ("ollama", "stop"))
+        self.assertEqual(parse_command_tokens("ollama --verbose"), ("ollama", None))
+        self.assertEqual(parse_command_tokens("/usr/local/bin/ollama stop model"), ("ollama", "stop"))
+        self.assertEqual(parse_command_tokens(""), ("", None))
+
+    def test_extract_help_commands_ollama_and_gh(self) -> None:
+        sections = extract_help_commands(OLLAMA_HELP)
+        self.assertEqual(len(sections), 1)
+        title, entries = sections[0]
+        self.assertEqual(title, "Available Commands")
+        names = [name for name, _ in entries]
+        self.assertIn("stop", names)
+        self.assertIn("serve", names)
+        self.assertIn("show", names)
+        self.assertIn("push", names)
+
+        gh_sections = extract_help_commands(GH_HELP)
+        self.assertEqual([t for t, _ in gh_sections], ["CORE COMMANDS", "ADDITIONAL COMMANDS"])
+        core_names = [name for name, _ in gh_sections[0][1]]
+        self.assertEqual(core_names, ["auth", "pr", "repo"])
+
+    def test_extract_help_commands_ignores_flag_only_help(self) -> None:
+        flag_help = "Usage: tar [OPTIONS]\n\nOptions:\n  -x  extract\n  -f  archive file\n"
+        self.assertEqual(extract_help_commands(flag_help), [])
 
     def test_is_shell(self) -> None:
         self.assertTrue(is_shell("zsh"))
@@ -44,10 +123,56 @@ class TestLookup(unittest.TestCase):
 
     def test_tldr_fallback_used_when_no_sheet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with patch("iterm_sidekick.lookup._lookup_tldr", return_value="tar -xzf file.tar.gz\n"):
+            with (
+                patch("iterm_sidekick.lookup._lookup_tldr", return_value="tar -xzf file.tar.gz\n"),
+                patch("iterm_sidekick.lookup._run_help", return_value=None),
+            ):
                 out = render_context(cwd=tmp, job_name="zsh", typed_cmd="tar", sheets_dir=Path(tmp))
                 self.assertIn("tar (typing · tldr)", out)
                 self.assertIn("tar -xzf", out)
+
+    def test_tldr_includes_help_available_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("iterm_sidekick.lookup._lookup_tldr", return_value="ollama serve\nollama run model\n"),
+                patch("iterm_sidekick.lookup._run_help", return_value=OLLAMA_HELP),
+            ):
+                out = render_context(cwd=tmp, job_name="zsh", typed_cmd="ollama", sheets_dir=Path(tmp))
+                self.assertIn("ollama (typing · tldr + help)", out)
+                self.assertIn("ollama serve", out)
+                self.assertIn("Available Commands", out)
+                self.assertIn("stop", out)
+                self.assertIn("Stop a running model", out)
+                self.assertIn("push", out)
+
+    def test_subcommand_help_updates_for_known_subcommand(self) -> None:
+        def fake_run_help(cmd: str, sub: str | None = None) -> str | None:
+            if cmd == "ollama" and sub is None:
+                return OLLAMA_HELP
+            if cmd == "ollama" and sub == "stop":
+                return OLLAMA_STOP_HELP
+            return None
+
+        def fake_tldr(cmd: str, sub: str | None = None) -> str | None:
+            if cmd == "ollama" and sub is None:
+                return "ollama serve\n"
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("iterm_sidekick.lookup._lookup_tldr", side_effect=fake_tldr),
+                patch("iterm_sidekick.lookup._run_help", side_effect=fake_run_help),
+            ):
+                out_stop = render_context(cwd=tmp, job_name="zsh", typed_cmd="ollama stop", sheets_dir=Path(tmp))
+                self.assertIn("ollama stop (typing · --help)", out_stop)
+                self.assertIn("Stop a running model", out_stop)
+                self.assertIn("ollama stop MODEL [flags]", out_stop)
+
+                # Partial subcommand falls back cleanly to parent with Available Commands
+                out_partial = render_context(cwd=tmp, job_name="zsh", typed_cmd="ollama st", sheets_dir=Path(tmp))
+                self.assertIn("ollama (typing · tldr + help)", out_partial)
+                self.assertIn("Available Commands", out_partial)
+                self.assertIn("stop", out_partial)
 
     def test_directory_context_when_at_shell_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -38,19 +38,30 @@ _sidekick_chpwd() {
 }
 
 _sidekick_zle_redraw() {
+  setopt localoptions noglob
   local buf="${BUFFER:-}"
   local cmd=""
   # Trigger as soon as the user types "<command> " (word followed by space)
   if [[ "$buf" == *" "* ]]; then
-    cmd="${buf%% *}"
+    local trimmed="${buf#"${buf%%[![:space:]]*}"}"
+    local -a words
+    words=(${=trimmed})
+    local idx=1
     # Skip leading sudo/env/nohup wrappers to show the real command
-    if [[ "$cmd" == "sudo" || "$cmd" == "env" || "$cmd" == "nohup" ]]; then
-      local rest="${buf#* }"
-      rest="${rest#"${rest%%[![:space:]]*}"}"
-      if [[ "$rest" == *" "* ]]; then
-        cmd="${rest%% *}"
-      else
-        cmd=""
+    while (( idx <= ${#words} )) && [[ "${words[$idx]}" == "sudo" || "${words[$idx]}" == "env" || "${words[$idx]}" == "nohup" ]]; do
+      (( idx++ ))
+    done
+    if (( idx <= ${#words} )); then
+      local base="${words[$idx]}"
+      local rest="${trimmed#*"$base"}"
+      if [[ "$rest" == [[:space:]]* ]]; then
+        cmd="$base"
+        if (( idx + 1 <= ${#words} )); then
+          local sub="${words[$((idx + 1))]}"
+          if [[ "$sub" != -* ]]; then
+            cmd="$base $sub"
+          fi
+        fi
       fi
     fi
   fi
