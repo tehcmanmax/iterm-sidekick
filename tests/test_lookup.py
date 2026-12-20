@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from iterm_sidekick.lookup import (
     extract_help_commands,
+    extract_help_options,
     is_shell,
     normalize_command,
     parse_command_tokens,
@@ -60,6 +61,42 @@ CORE COMMANDS
 ADDITIONAL COMMANDS
   api:         Make an authenticated GitHub API request
 """
+
+
+RG_SHORT_HELP = """\
+ripgrep 16.0.0
+
+Use -h for short descriptions and --help for more details.
+
+USAGE:
+  rg [OPTIONS] PATTERN [PATH ...]
+
+INPUT OPTIONS:
+  -e, --regexp=PATTERN            A pattern to search for.
+  -z, --search-zip                Search in compressed files.
+
+SEARCH OPTIONS:
+  -i, --ignore-case               Case insensitive search.
+  -S, --smart-case                Smart case search.
+
+FILTER OPTIONS:
+  -g, --glob=GLOB                 Include or exclude file paths.
+  -., --hidden                    Search hidden files and directories.
+  --ignore-file-case-insensitive  Process ignore files case insensitively.
+"""
+
+RG_LONG_HELP = (
+    "ripgrep 16.0.0\n\nUse -h for short descriptions and --help for more details.\n\n"
+    "USAGE:\n    rg [OPTIONS] PATTERN [PATH ...]\n\n"
+    "INPUT OPTIONS:\n"
+    "    -e PATTERN, --regexp=PATTERN\n"
+    "        A pattern to search for. This option can be provided multiple times,\n"
+    "        where all patterns given are searched.\n\n"
+    "SEARCH OPTIONS:\n"
+    "    -i, --ignore-case\n"
+    "        When this flag is provided, all patterns will be searched case\n"
+    "        insensitively. This overrides --smart-case.\n"
+)
 
 
 class TestLookup(unittest.TestCase):
@@ -173,6 +210,37 @@ class TestLookup(unittest.TestCase):
                 self.assertIn("ollama (typing · tldr + help)", out_partial)
                 self.assertIn("Available Commands", out_partial)
                 self.assertIn("stop", out_partial)
+
+    def test_extract_help_options_rg_short_and_long(self) -> None:
+        short_sections = extract_help_options(RG_SHORT_HELP)
+        self.assertEqual(
+            [title for title, _ in short_sections],
+            ["Input Options", "Search Options", "Filter Options"],
+        )
+        filter_flags = [flag for flag, _ in short_sections[2][1]]
+        self.assertIn("-g, --glob=GLOB", filter_flags)
+        self.assertIn("-., --hidden", filter_flags)
+        self.assertIn("--ignore-file-case-insensitive", filter_flags)
+
+        long_sections = extract_help_options(RG_LONG_HELP)
+        self.assertEqual([title for title, _ in long_sections], ["Input Options", "Search Options"])
+        self.assertEqual(long_sections[0][1][0][1], "A pattern to search for")
+
+    def test_rg_prefers_short_help_and_includes_options_with_tldr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch("iterm_sidekick.lookup._lookup_tldr", return_value="rg pattern\n"),
+                patch("iterm_sidekick.lookup._run_help", return_value=RG_LONG_HELP),
+                patch("iterm_sidekick.lookup._run_short_help", return_value=RG_SHORT_HELP),
+            ):
+                out = render_context(cwd=tmp, job_name="zsh", typed_cmd="rg", sheets_dir=Path(tmp))
+                self.assertIn("rg (typing · tldr + help)", out)
+                self.assertIn("rg pattern", out)
+                self.assertIn("Input Options", out)
+                self.assertIn("Search Options", out)
+                self.assertIn("Filter Options", out)
+                self.assertIn("-i, --ignore-case", out)
+                self.assertIn("-., --hidden", out)
 
     def test_directory_context_when_at_shell_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

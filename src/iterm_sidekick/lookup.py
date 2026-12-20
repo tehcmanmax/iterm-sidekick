@@ -58,6 +58,13 @@ _CMD_ENTRY_SPACES_RE = re.compile(
     r"^(\s+)([A-Za-z0-9][A-Za-z0-9._*:-]*(?:,\s*[A-Za-z0-9._-]+)*)\s{2,}(.+)$"
 )
 _CMD_ENTRY_COLON_RE = re.compile(r"^(\s+)([A-Za-z0-9][A-Za-z0-9._*-]*):\s+(.+)$")
+_OPT_SINGLE_LINE_RE = re.compile(
+    r"^(\s+)(-(?:-[A-Za-z0-9\[]|[A-Za-z0-9.?@#]).*?)\s{2,}(\S.*)$"
+)
+_OPT_FLAG_ONLY_RE = re.compile(
+    r"^(\s+)(-(?:-[A-Za-z0-9\[]|[A-Za-z0-9.?@#])[^\n]*)$"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def normalize_command(name: str | None) -> str:
@@ -207,6 +214,153 @@ def extract_help_commands(raw_help: str) -> list[tuple[str, list[tuple[str, str]
     return sections
 
 
+def _summarize_description(desc: str, max_len: int = 56) -> str:
+    """Shorten a help description to a single neat phrase."""
+    text = " ".join(desc.split()).strip()
+    if not text:
+        return ""
+    parts = _SENTENCE_SPLIT_RE.split(text, maxsplit=1)
+    if len(parts) > 1 and len(parts[0]) >= 12:
+        text = parts[0]
+    text = text.rstrip(".;:")
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len - 3].rsplit(" ", 1)[0].rstrip(",;:-")
+    if len(cut) < 12:
+        cut = text[: max_len - 3]
+    return cut + "..."
+
+
+def _is_option_section_heading(line: str) -> str | None:
+    """Return a neat section title if line starts an options/flags section in --help."""
+    if not line or line[0].isspace():
+        return None
+    if _is_command_section_heading(line):
+        return None
+    stripped = line.strip()
+    if len(stripped) > 55:
+        return None
+    is_colon_heading = stripped.endswith(":")
+    is_upper_heading = stripped.isupper() and any(ch.isalpha() for ch in stripped)
+    if not (is_colon_heading or is_upper_heading):
+        return None
+    title = stripped.rstrip(":").strip()
+    lower = title.lower()
+    if lower in {"usage", "arguments", "positional arguments", "args", "examples", "example"}:
+        return None
+    if lower.startswith(
+        (
+            "use ",
+            "usage",
+            "run ",
+            "see ",
+            "try ",
+            "for ",
+            "example",
+            "project ",
+            "note",
+            "environment",
+            "learn more",
+            "inherited ",
+        )
+    ):
+        return None
+    if title.isupper():
+        title = title.title()
+    return title
+
+
+def extract_help_options(raw_help: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Parse and summarize option/flag sections from -h or --help output."""
+    clean = _ANSI_RE.sub("", raw_help)
+    lines = [line.rstrip() for line in clean.splitlines()]
+    sections: list[tuple[str, list[tuple[str, str]]]] = []
+    current_title = "Options"
+    current_entries: list[tuple[str, str]] = []
+    in_command_section = False
+
+    def flush() -> None:
+        nonlocal current_entries
+        if current_entries:
+            sections.append((current_title, current_entries))
+        current_entries = []
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if not line:
+            in_command_section = False
+            i += 1
+            continue
+
+        if not line[0].isspace():
+            if _is_command_section_heading(line):
+                flush()
+                in_command_section = True
+                i += 1
+                continue
+            in_command_section = False
+            heading = _is_option_section_heading(line)
+            if heading:
+                flush()
+                current_title = heading
+            i += 1
+            continue
+
+        if in_command_section:
+            i += 1
+            continue
+
+        single = _OPT_SINGLE_LINE_RE.match(line)
+        if single:
+            flag = " ".join(single.group(2).split()).strip()
+            desc = _summarize_description(single.group(3))
+            if flag and desc:
+                current_entries.append((flag, desc))
+            i += 1
+            continue
+
+        flag_only = _OPT_FLAG_ONLY_RE.match(line)
+        if flag_only:
+            flag_indent = len(flag_only.group(1))
+            flag = " ".join(flag_only.group(2).split()).strip()
+            if len(flag) <= 55 and not flag.endswith((".", ":")):
+                # Look ahead for an indented description paragraph
+                j = i + 1
+                desc_parts: list[str] = []
+                while j < n and lines[j]:
+                    next_line = lines[j]
+                    next_indent = len(next_line) - len(next_line.lstrip())
+                    if next_indent <= flag_indent:
+                        break
+                    if _OPT_SINGLE_LINE_RE.match(next_line) or _OPT_FLAG_ONLY_RE.match(next_line):
+                        break
+                    desc_parts.append(next_line.strip())
+                    joined = " ".join(desc_parts)
+                    if "." in joined or len(joined) >= 70:
+                        break
+                    j += 1
+                if desc_parts:
+                    desc = _summarize_description(" ".join(desc_parts))
+                    if desc:
+                        current_entries.append((flag, desc))
+                    # Advance past the rest of this option's description block
+                    while j < n and lines[j]:
+                        next_line = lines[j]
+                        next_indent = len(next_line) - len(next_line.lstrip())
+                        if next_indent <= flag_indent:
+                            break
+                        j += 1
+                    i = j
+                    continue
+
+        i += 1
+
+    flush()
+    return sections
+
+
 def _format_help_commands(sections: list[tuple[str, list[tuple[str, str]]]]) -> str:
     """Format parsed --help command sections with readable ANSI styling."""
     bold = "\033[1m"
@@ -223,6 +377,41 @@ def _format_help_commands(sections: list[tuple[str, list[tuple[str, str]]]]) -> 
         for name, desc in entries:
             out.append(f"  {bold}{name:<{pad}}{reset}  {dim}{desc}{reset}")
     return "\n".join(out) + "\n"
+
+
+def _format_help_options(sections: list[tuple[str, list[tuple[str, str]]]]) -> str:
+    """Format parsed and summarized --help option sections neatly."""
+    bold = "\033[1m"
+    yellow = "\033[33m"
+    dim = "\033[2m"
+    reset = "\033[0m"
+
+    out: list[str] = []
+    for title, entries in sections:
+        if out:
+            out.append("")
+        out.append(f"{bold}{yellow}{title}{reset}")
+        for flag, desc in entries:
+            if len(flag) <= 20:
+                out.append(f"  {bold}{flag:<20}{reset} {dim}{desc}{reset}")
+            else:
+                out.append(f"  {bold}{flag}{reset}")
+                out.append(f"    {dim}{desc}{reset}")
+    return "\n".join(out) + "\n"
+
+
+def _format_help_overview(
+    cmd_sections: list[tuple[str, list[tuple[str, str]]]],
+    opt_sections: list[tuple[str, list[tuple[str, str]]]],
+) -> str:
+    parts: list[str] = []
+    if cmd_sections:
+        parts.append(_format_help_commands(cmd_sections).rstrip("\n"))
+    if opt_sections:
+        parts.append(_format_help_options(opt_sections).rstrip("\n"))
+    if not parts:
+        return ""
+    return "\n\n".join(parts) + "\n"
 
 
 @lru_cache(maxsize=128)
@@ -249,6 +438,16 @@ def _lookup_tldr(command: str, subcommand: str | None = None) -> str | None:
     return None
 
 
+def _help_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "PAGER": "cat",
+        "GIT_PAGER": "cat",
+        "MANPAGER": "cat",
+        "NO_COLOR": "1",
+    }
+
+
 @lru_cache(maxsize=128)
 def _run_help(command: str, subcommand: str | None = None) -> str | None:
     if command in UNSAFE_HELP_COMMANDS or not _VALID_CMD_RE.match(command):
@@ -260,13 +459,6 @@ def _run_help(command: str, subcommand: str | None = None) -> str | None:
         return None
     help_flag = "-h" if (subcommand and command in SUBCOMMAND_SHORT_HELP_COMMANDS) else "--help"
     argv = [exe, subcommand, help_flag] if subcommand else [exe, help_flag]
-    env = {
-        **os.environ,
-        "PAGER": "cat",
-        "GIT_PAGER": "cat",
-        "MANPAGER": "cat",
-        "NO_COLOR": "1",
-    }
     try:
         proc = subprocess.run(
             argv,
@@ -274,7 +466,7 @@ def _run_help(command: str, subcommand: str | None = None) -> str | None:
             text=True,
             timeout=1.5,
             stdin=subprocess.DEVNULL,
-            env=env,
+            env=_help_env(),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -291,10 +483,66 @@ def _run_help(command: str, subcommand: str | None = None) -> str | None:
     return raw
 
 
+@lru_cache(maxsize=128)
+def _run_short_help(command: str, subcommand: str | None = None) -> str | None:
+    """Try `-h` for tools like ripgrep/clap whose `--help` is a huge manual."""
+    if command in UNSAFE_HELP_COMMANDS or not _VALID_CMD_RE.match(command):
+        return None
+    if subcommand and (subcommand.startswith("-") or not _VALID_CMD_RE.match(subcommand)):
+        return None
+    exe = shutil.which(command)
+    if not exe:
+        return None
+    argv = [exe, subcommand, "-h"] if subcommand else [exe, "-h"]
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            stdin=subprocess.DEVNULL,
+            env=_help_env(),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode != 0 or not raw or "usage:" not in raw.lower():
+        return None
+    return raw
+
+
+def _run_best_help(command: str, subcommand: str | None = None) -> str | None:
+    """Return `-h` when `--help` is huge and `-h` provides a compact summary."""
+    long_help = _run_help(command, subcommand)
+    if not long_help:
+        return None
+    long_lines = long_help.splitlines()
+    lower = long_help.lower()
+    hints_short = "use -h for short" in lower or "-h for short" in lower
+    if hints_short or len(long_lines) > 120:
+        short_help = _run_short_help(command, subcommand)
+        if short_help and (hints_short or len(short_help.splitlines()) < len(long_lines)):
+            return short_help
+    return long_help
+
+
+def _lookup_help_overview(
+    command: str, subcommand: str | None = None
+) -> tuple[
+    list[tuple[str, list[tuple[str, str]]]],
+    list[tuple[str, list[tuple[str, str]]]],
+]:
+    raw = _run_best_help(command, subcommand)
+    if not raw:
+        return [], []
+    return extract_help_commands(raw), extract_help_options(raw)
+
+
 def _lookup_help_commands(
     command: str, subcommand: str | None = None
 ) -> list[tuple[str, list[tuple[str, str]]]]:
-    raw = _run_help(command, subcommand)
+    raw = _run_best_help(command, subcommand)
     if not raw:
         return []
     return extract_help_commands(raw)
@@ -317,7 +565,7 @@ def _lookup_help(
     max_lines: int = 55,
     source_label: str = "",
 ) -> str | None:
-    raw = _run_help(command, subcommand)
+    raw = _run_best_help(command, subcommand)
     if not raw:
         return None
     lines = [line.rstrip() for line in raw.splitlines()]
@@ -330,35 +578,46 @@ def _lookup_help(
             continue
         compact.append(line)
         prev_blank = blank
-    truncated = len(compact) > max_lines
-    shown = compact[:max_lines]
+
     display = f"{command} {subcommand}" if subcommand else command
-    if truncated:
-        shown.append(f"\n... (trimmed to {max_lines} lines; run `{display} --help` for all)")
     bold = "\033[1m"
     cyan = "\033[36m"
     dim = "\033[2m"
     reset = "\033[0m"
     title = f"{display} ({source_label} · --help)" if source_label else f"{display} --help"
     header = f"{bold}{cyan}{title}{reset}\n{dim}{'─' * 36}{reset}\n"
+
+    # For large help outputs (e.g. rg, grep), show a neat summarized overview of all
+    # commands and options instead of truncating mid-file.
+    if len(compact) > max_lines:
+        cmd_sections = extract_help_commands(raw)
+        opt_sections = extract_help_options(raw)
+        overview = _format_help_overview(cmd_sections, opt_sections)
+        if overview:
+            return header + overview
+
+    truncated = len(compact) > max_lines
+    shown = compact[:max_lines]
+    if truncated:
+        shown.append(f"\n... (trimmed to {max_lines} lines; run `{display} --help` for all)")
     return header + "\n".join(shown) + "\n"
 
 
 def _render_tldr_with_help(
     display: str,
     tldr_out: str,
-    help_sections: list[tuple[str, list[tuple[str, str]]]],
+    cmd_sections: list[tuple[str, list[tuple[str, str]]]],
+    opt_sections: list[tuple[str, list[tuple[str, str]]]] | None = None,
     source_label: str = "",
 ) -> str:
     bold = "\033[1m"
     cyan = "\033[36m"
     dim = "\033[2m"
     reset = "\033[0m"
-    suffix = "tldr + help" if help_sections else "tldr"
+    overview = _format_help_overview(cmd_sections, opt_sections or [])
+    suffix = "tldr + help" if overview else "tldr"
     title = f"{display} ({source_label} · {suffix})" if source_label else f"{display} ({suffix})"
-    body = tldr_out
-    if help_sections:
-        body = f"{tldr_out.rstrip()}\n\n{_format_help_commands(help_sections)}"
+    body = f"{tldr_out.rstrip()}\n\n{overview}" if overview else tldr_out
     return f"{bold}{cyan}{title}{reset}\n{dim}{'─' * 36}{reset}\n{body}"
 
 
@@ -368,7 +627,7 @@ def render_command_help(
     source_label: str = "",
 ) -> str | None:
     """Resolve help for a command (or command + subcommand):
-    custom sheet -> tldr (+ --help available commands) -> trimmed --help.
+    custom sheet -> tldr (+ summarized --help commands & options) -> trimmed/summarized --help.
     """
     cmd, subcmd = parse_command_tokens(command)
     if not cmd:
@@ -379,10 +638,10 @@ def render_command_help(
         known_subcmds = _known_help_subcommands(cmd)
         if subcmd in known_subcmds:
             sub_tldr = _lookup_tldr(cmd, subcmd)
-            sub_sections = _lookup_help_commands(cmd, subcmd)
+            sub_cmds, sub_opts = _lookup_help_overview(cmd, subcmd)
             if sub_tldr:
                 return _render_tldr_with_help(
-                    f"{cmd} {subcmd}", sub_tldr, sub_sections, source_label=source_label
+                    f"{cmd} {subcmd}", sub_tldr, sub_cmds, sub_opts, source_label=source_label
                 )
             sub_help = _lookup_help(cmd, subcmd, source_label=source_label)
             if sub_help:
@@ -391,7 +650,7 @@ def render_command_help(
             sub_tldr = _lookup_tldr(cmd, subcmd)
             if sub_tldr:
                 return _render_tldr_with_help(
-                    f"{cmd} {subcmd}", sub_tldr, [], source_label=source_label
+                    f"{cmd} {subcmd}", sub_tldr, [], [], source_label=source_label
                 )
 
     sheet = find_sheet(cmd, sheets_dir=sheets_dir)
@@ -401,8 +660,10 @@ def render_command_help(
 
     tldr_out = _lookup_tldr(cmd)
     if tldr_out:
-        help_sections = _lookup_help_commands(cmd)
-        return _render_tldr_with_help(cmd, tldr_out, help_sections, source_label=source_label)
+        cmd_sections, opt_sections = _lookup_help_overview(cmd)
+        return _render_tldr_with_help(
+            cmd, tldr_out, cmd_sections, opt_sections, source_label=source_label
+        )
 
     help_out = _lookup_help(cmd, source_label=source_label)
     if help_out:
