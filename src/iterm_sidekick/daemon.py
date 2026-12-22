@@ -72,6 +72,12 @@ def _extract_command_from_screen(contents: object) -> str:
     return extract_typed_command_from_line("".join(parts))
 
 
+def _log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    sys.stderr.write(f"[iterm-sidekick {ts}] {msg}\n")
+    sys.stderr.flush()
+
+
 def _viewer_command(state_file: Path) -> str:
     py = shlex.quote(sys.executable)
     pkg_parent = shlex.quote(str(Path(__file__).resolve().parent.parent))
@@ -147,50 +153,14 @@ def run_daemon() -> None:
         helper_ids: set[str] = set()
         disabled_tabs: set[str] = set()
 
-        async def open_helper_for(main_session: iterm2.Session) -> None:
-            sid = main_session.session_id
-            if sid in helper_ids or sid in pairs:
-                return
-            tab = main_session.tab
-            if tab is not None and tab.tab_id in disabled_tabs:
-                return
-
-            state_file = STATE_ROOT / f"pane-{sid}.txt"
-            cwd = (
-                await main_session.async_get_variable("user.sidekick_cwd")
-                or await main_session.async_get_variable("path")
-                or str(Path.home())
-            )
-            job = await main_session.async_get_variable("jobName") or "zsh"
-            typed = await main_session.async_get_variable("user.sidekick_cmd") or ""
-
-            state = PaneState(
-                main_session_id=sid,
-                state_file=state_file,
-                cwd=str(cwd),
-                job_name=str(job),
-                typed_cmd=str(typed),
-            )
-            pairs[sid] = state
-            _write_state(state)
-
-            try:
-                helper = await main_session.async_split_pane(vertical=True)
-            except Exception:
-                pairs.pop(sid, None)
-                return
-
-            state.helper_session_id = helper.session_id
-            helper_ids.add(helper.session_id)
-
-            await _resize_split(app, sid, helper.session_id)
-            await helper.async_send_text(_viewer_command(state_file))
-            # Keep keyboard focus in the main left pane
-            await main_session.async_activate()
+        async def attach_monitors(main_session: iterm2.Session, state: PaneState) -> None:
+            sid = state.main_session_id
 
             async def watch_remote_screen() -> None:
                 try:
-                    contents = await main_session.async_get_screen_contents()
+                    contents = await asyncio.wait_for(
+                        main_session.async_get_screen_contents(), timeout=3.0
+                    )
                     cmd = _extract_command_from_screen(contents)
                     if cmd != state.remote_typed_cmd:
                         state.remote_typed_cmd = cmd
@@ -204,8 +174,8 @@ def run_daemon() -> None:
                                 _write_state(state)
                 except asyncio.CancelledError:
                     return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log(f"watch_remote_screen({sid}) error: {exc!r}")
 
             def sync_remote_watcher() -> None:
                 if is_remote_shell_job(state.job_name):
@@ -231,8 +201,10 @@ def run_daemon() -> None:
                             if attr == "job_name":
                                 sync_remote_watcher()
                             _write_state(state)
-                except Exception:
-                    pass
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    _log(f"watch_var({sid}, {var_name}) error: {exc!r}")
 
             state.tasks = [
                 asyncio.create_task(watch_var("path", "cwd")),
@@ -241,6 +213,83 @@ def run_daemon() -> None:
                 asyncio.create_task(watch_var("user.sidekick_cmd", "typed_cmd")),
             ]
             sync_remote_watcher()
+
+        async def _build_state(main_session: iterm2.Session) -> PaneState:
+            sid = main_session.session_id
+            state_file = STATE_ROOT / f"pane-{sid}.txt"
+            cwd = (
+                await main_session.async_get_variable("user.sidekick_cwd")
+                or await main_session.async_get_variable("path")
+                or str(Path.home())
+            )
+            job = await main_session.async_get_variable("jobName") or "zsh"
+            typed = await main_session.async_get_variable("user.sidekick_cmd") or ""
+            return PaneState(
+                main_session_id=sid,
+                state_file=state_file,
+                cwd=str(cwd),
+                job_name=str(job),
+                typed_cmd=str(typed),
+            )
+
+        async def reattach_existing_pair(
+            main_session: iterm2.Session, helper_session: iterm2.Session
+        ) -> None:
+            sid = main_session.session_id
+            if sid in helper_ids or sid in pairs:
+                return
+            state = await _build_state(main_session)
+            state.helper_session_id = helper_session.session_id
+            pairs[sid] = state
+            helper_ids.add(helper_session.session_id)
+            _write_state(state)
+            await attach_monitors(main_session, state)
+
+        async def open_helper_for(main_session: iterm2.Session) -> None:
+            sid = main_session.session_id
+            if sid in helper_ids or sid in pairs:
+                return
+            tab = main_session.tab
+            if tab is not None and tab.tab_id in disabled_tabs:
+                return
+
+            state = await _build_state(main_session)
+            pairs[sid] = state
+            _write_state(state)
+
+            try:
+                helper = await asyncio.wait_for(
+                    main_session.async_split_pane(vertical=True), timeout=5.0
+                )
+            except Exception as exc:
+                _log(f"open_helper_for({sid}) split error: {exc!r}")
+                pairs.pop(sid, None)
+                return
+
+            state.helper_session_id = helper.session_id
+            helper_ids.add(helper.session_id)
+
+            # Start variable and remote-screen monitors immediately so updates never stall
+            await attach_monitors(main_session, state)
+
+            try:
+                await asyncio.wait_for(_resize_split(app, sid, helper.session_id), timeout=3.0)
+            except Exception as exc:
+                _log(f"open_helper_for({sid}) resize error: {exc!r}")
+            try:
+                await asyncio.wait_for(
+                    helper.async_send_text(_viewer_command(state.state_file)), timeout=3.0
+                )
+            except Exception as exc:
+                _log(f"open_helper_for({sid}) send_text error: {exc!r}")
+            # Keep keyboard focus in the main left pane without stealing macOS window focus
+            try:
+                await asyncio.wait_for(
+                    main_session.async_activate(select_session=True, order_window_front=False),
+                    timeout=3.0,
+                )
+            except Exception as exc:
+                _log(f"open_helper_for({sid}) activate error: {exc!r}")
 
         async def close_helper_for(main_sid: str) -> None:
             state = pairs.pop(main_sid, None)
@@ -291,11 +340,19 @@ def run_daemon() -> None:
                             break
                 await open_helper_for(target)
 
-        # Attach to existing tabs on startup if they have a single pane
+        # Attach to existing tabs on startup (single-pane tabs or already-split sidekick tabs)
         for window in app.terminal_windows:
             for tab in window.tabs:
                 if len(tab.sessions) == 1:
                     await open_helper_for(tab.sessions[0])
+                elif len(tab.sessions) == 2:
+                    s0, s1 = tab.sessions[0], tab.sessions[1]
+                    s0_has_state = (STATE_ROOT / f"pane-{s0.session_id}.txt").exists()
+                    s1_has_state = (STATE_ROOT / f"pane-{s1.session_id}.txt").exists()
+                    if s0_has_state and not s1_has_state:
+                        await reattach_existing_pair(s0, s1)
+                    elif s1_has_state and not s0_has_state:
+                        await reattach_existing_pair(s1, s0)
 
         async def monitor_new_sessions() -> None:
             async with iterm2.NewSessionMonitor(connection) as mon:
@@ -313,7 +370,7 @@ def run_daemon() -> None:
                     # Only auto-split when a tab starts fresh (1 pane)
                     tab = session.tab
                     if tab is not None and len(tab.sessions) == 1:
-                        await open_helper_for(session)
+                        asyncio.create_task(open_helper_for(session))
 
         async def monitor_terminations() -> None:
             async with iterm2.SessionTerminationMonitor(connection) as mon:
