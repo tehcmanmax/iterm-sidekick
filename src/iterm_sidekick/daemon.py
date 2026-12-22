@@ -58,10 +58,10 @@ def _read_cursor_line_and_screen(contents: object) -> tuple[str, list[str]]:
     cursor_y = int(getattr(coord, "y", 0))
     base_y = int(getattr(contents, "number_of_lines_above_screen", 0) or 0)
 
-    if 0 <= cursor_y - base_y < n_lines:
-        row_idx = cursor_y - base_y
-    elif 0 <= cursor_y < n_lines:
+    if 0 <= cursor_y < n_lines:
         row_idx = cursor_y
+    elif 0 <= cursor_y - base_y < n_lines:
+        row_idx = cursor_y - base_y
     else:
         return "", lines
 
@@ -221,6 +221,8 @@ def run_daemon() -> None:
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
+                    if "SESSION_NOT_FOUND" in str(exc):
+                        return
                     _log(f"watch_remote_screen({sid}) error: {exc!r}")
 
             def sync_remote_watcher() -> None:
@@ -252,6 +254,8 @@ def run_daemon() -> None:
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
+                    if "SESSION_NOT_FOUND" in str(exc):
+                        return
                     _log(f"watch_var({sid}, {var_name}) error: {exc!r}")
 
             state.tasks = [

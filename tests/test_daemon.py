@@ -54,9 +54,24 @@ class TestDaemonScreenExtraction(unittest.TestCase):
             _FakeLine("/home/user"),
             _FakeLine("user@ai-dev:~$ rg --files"),
         ]
+        # Screen-relative cursor_y (standard iTerm2 ScreenContents) with scrollback above screen
+        screen_rel = _FakeScreen(lines, cursor_x=len(lines[2].string) + 1, cursor_y=2, lines_above=1)
+        self.assertEqual(_extract_command_from_screen(screen_rel), "rg")
+
         # Absolute cursor_y = lines_above (120) + row_idx (2)
-        screen = _FakeScreen(lines, cursor_x=len(lines[2].string) + 1, cursor_y=122, lines_above=120)
-        self.assertEqual(_extract_command_from_screen(screen), "rg")
+        screen_abs = _FakeScreen(lines, cursor_x=len(lines[2].string) + 1, cursor_y=122, lines_above=120)
+        self.assertEqual(_extract_command_from_screen(screen_abs), "rg")
+
+    def test_detects_python_repl_after_scrollback(self) -> None:
+        lines = [
+            _FakeLine("user@ai-dev:~$ python3"),
+            _FakeLine("Python 3.12.3 (main) on linux"),
+            _FakeLine('Type "help", "copyright", "credits" or "license" for more information.'),
+            _FakeLine(">>>"),
+        ]
+        screen = _FakeScreen(lines, cursor_x=4, cursor_y=3, lines_above=2)
+        cmd, app, _ = _inspect_remote_screen(screen, "")
+        self.assertEqual((cmd, app), ("", "python3"))
 
     def test_joins_soft_wrapped_prompt_lines(self) -> None:
         lines = [

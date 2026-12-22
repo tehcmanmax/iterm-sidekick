@@ -806,6 +806,15 @@ def detect_remote_app_from_screen(lines: list[str] | tuple[str, ...], cursor_lin
     if not lines:
         return ""
 
+    if not stripped_cursor:
+        for line in reversed(lines):
+            s = line.strip()
+            if not s:
+                continue
+            if s in (">>>", "...") or line.startswith((">>> ", "... ")) or _IPYTHON_PROMPT_RE.match(line):
+                return "python3"
+            break
+
     top_lines = [line for line in lines[:6] if line.strip()]
     top_blob = "\n".join(top_lines)
     bottom = lines[-1].strip()
