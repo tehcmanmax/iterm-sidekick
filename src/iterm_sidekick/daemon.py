@@ -14,7 +14,11 @@ from pathlib import Path
 
 from .lookup import (
     DEFAULT_SHEETS_DIR,
+    INTERACTIVE_REMOTE_APPS,
+    detect_remote_app_from_screen,
+    extract_prompt_base_command,
     extract_typed_command_from_line,
+    is_prompt_line,
     is_remote_shell_job,
     render_context,
 )
@@ -32,19 +36,24 @@ class PaneState:
     job_name: str = "zsh"
     typed_cmd: str = ""
     remote_typed_cmd: str = ""
+    remote_active_app: str = ""
+    remote_last_prompt_app: str = ""
     last_rendered: str = ""
     tasks: list[asyncio.Task] = field(default_factory=list)
     remote_screen_task: asyncio.Task | None = None
 
 
-def _extract_command_from_screen(contents: object) -> str:
-    """Extract the typed command from the cursor line of an iTerm2 ScreenContents snapshot."""
+def _read_cursor_line_and_screen(contents: object) -> tuple[str, list[str]]:
+    """Return (full_cursor_line, all_screen_lines) from an iTerm2 ScreenContents snapshot."""
     if contents is None:
-        return ""
+        return "", []
     n_lines = getattr(contents, "number_of_lines", 0)
     coord = getattr(contents, "cursor_coord", None)
-    if not n_lines or coord is None:
-        return ""
+    if not n_lines:
+        return "", []
+    lines = [contents.line(i).string for i in range(n_lines)]
+    if coord is None:
+        return "", lines
     cursor_x = int(getattr(coord, "x", 0))
     cursor_y = int(getattr(coord, "y", 0))
     base_y = int(getattr(contents, "number_of_lines_above_screen", 0) or 0)
@@ -54,7 +63,7 @@ def _extract_command_from_screen(contents: object) -> str:
     elif 0 <= cursor_y < n_lines:
         row_idx = cursor_y
     else:
-        return ""
+        return "", lines
 
     start_idx = row_idx
     while start_idx > 0:
@@ -65,11 +74,43 @@ def _extract_command_from_screen(contents: object) -> str:
 
     parts: list[str] = []
     for i in range(start_idx, row_idx + 1):
-        text = contents.line(i).string
+        text = lines[i]
         if i == row_idx and cursor_x > len(text):
             text = text + (" " * (cursor_x - len(text)))
         parts.append(text)
-    return extract_typed_command_from_line("".join(parts))
+    return "".join(parts), lines
+
+
+def _extract_command_from_screen(contents: object) -> str:
+    """Extract the typed command from the cursor line of an iTerm2 ScreenContents snapshot."""
+    cursor_line, _ = _read_cursor_line_and_screen(contents)
+    return extract_typed_command_from_line(cursor_line)
+
+
+def _inspect_remote_screen(
+    contents: object, last_prompt_app: str = ""
+) -> tuple[str, str, str]:
+    """Return (remote_typed_cmd, remote_active_app, next_last_prompt_app) for an SSH screen."""
+    cursor_line, lines = _read_cursor_line_and_screen(contents)
+    if not lines:
+        return "", "", last_prompt_app
+
+    # Check screen signatures first so editing shell/markdown lines inside vim/htop stays detected
+    detected_app = detect_remote_app_from_screen(lines, cursor_line)
+    if detected_app:
+        return "", detected_app, last_prompt_app
+
+    # Back at a remote shell prompt: clear active app and track typed/submitted command
+    if is_prompt_line(cursor_line):
+        typed = extract_typed_command_from_line(cursor_line)
+        base = extract_prompt_base_command(cursor_line)
+        next_prompt_app = base if base in INTERACTIVE_REMOTE_APPS else ""
+        return typed, "", next_prompt_app
+
+    # Non-prompt screen with no explicit signature: keep recently launched interactive app if any
+    if last_prompt_app:
+        return "", last_prompt_app, last_prompt_app
+    return "", "", ""
 
 
 def _log(msg: str) -> None:
@@ -87,14 +128,15 @@ def _viewer_command(state_file: Path) -> str:
 
 def _write_state(state: PaneState) -> None:
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
-    active_typed_cmd = (
-        state.remote_typed_cmd if is_remote_shell_job(state.job_name) else state.typed_cmd
-    )
+    is_remote = is_remote_shell_job(state.job_name)
+    active_typed_cmd = state.remote_typed_cmd if is_remote else state.typed_cmd
+    active_remote_app = state.remote_active_app if is_remote else ""
     rendered = render_context(
         cwd=state.cwd or str(Path.home()),
         job_name=state.job_name,
         typed_cmd=active_typed_cmd,
         sheets_dir=DEFAULT_SHEETS_DIR,
+        remote_app=active_remote_app,
     )
     if rendered == state.last_rendered:
         return
@@ -167,9 +209,13 @@ def run_daemon() -> None:
                         except asyncio.TimeoutError:
                             contents = None
                         if contents is not None:
-                            cmd = _extract_command_from_screen(contents)
-                            if cmd != state.remote_typed_cmd:
+                            cmd, app_name, next_prompt_app = _inspect_remote_screen(
+                                contents, state.remote_last_prompt_app
+                            )
+                            state.remote_last_prompt_app = next_prompt_app
+                            if cmd != state.remote_typed_cmd or app_name != state.remote_active_app:
                                 state.remote_typed_cmd = cmd
+                                state.remote_active_app = app_name
                                 _write_state(state)
                         await asyncio.sleep(0.15)
                 except asyncio.CancelledError:
@@ -185,6 +231,8 @@ def run_daemon() -> None:
                     state.remote_screen_task.cancel()
                     state.remote_screen_task = None
                     state.remote_typed_cmd = ""
+                    state.remote_active_app = ""
+                    state.remote_last_prompt_app = ""
 
             # Attach VariableMonitors for path, jobName, user.sidekick_cwd, user.sidekick_cmd
             async def watch_var(var_name: str, attr: str) -> None:

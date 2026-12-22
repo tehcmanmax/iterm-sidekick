@@ -8,8 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from iterm_sidekick.lookup import (
+    detect_remote_app_from_screen,
     extract_help_commands,
     extract_help_options,
+    extract_prompt_base_command,
     extract_typed_command_from_line,
     is_remote_shell_job,
     is_shell,
@@ -290,6 +292,81 @@ class TestLookup(unittest.TestCase):
             out_idle = render_context(cwd=tmp, job_name="ssh", typed_cmd="", sheets_dir=sheets)
             self.assertIn("ssh (active app)", out_idle)
             self.assertIn("Force-close", out_idle)
+
+            # Active full-screen app inside SSH shows that app's cheatsheet
+            (sheets / "vim.txt").write_text("# Vim\n:wq  Save and quit\n", encoding="utf-8")
+            out_vim = render_context(
+                cwd=tmp, job_name="ssh", typed_cmd="", remote_app="vim", sheets_dir=sheets
+            )
+            self.assertIn("vim (ssh · active app)", out_vim)
+            self.assertIn("Save and quit", out_vim)
+
+    def test_detect_remote_app_from_screen(self) -> None:
+        # vim empty buffer / mode / ruler
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                ["hello", "~", "~", "~", "-- INSERT --                                      1,5           All"],
+                "hello",
+            ),
+            "vim",
+        )
+        # htop header + footer
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                [
+                    "  1  [|||       12.0%]   Tasks: 42, 120 thr; 1 running",
+                    "  Mem[|||||     2.1G/16G]   Load average: 0.40 0.35 0.30",
+                    "  Swp[          0K/0K]      Uptime: 10 days",
+                    "F1Help  F2Setup F3Search F10Quit",
+                ],
+                "",
+            ),
+            "htop",
+        )
+        # top
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                ["top - 00:25:17 up 3 days,  1 user,  load average: 0.15, 0.10, 0.05", "Tasks: 200 total"],
+                "",
+            ),
+            "top",
+        )
+        # man
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                ["LS(1)  User Commands", "Manual page ls(1) line 1 (press h for help or q to quit)"],
+                "Manual page ls(1) line 1 (press h for help or q to quit)",
+            ),
+            "man",
+        )
+        # less
+        self.assertEqual(
+            detect_remote_app_from_screen(["line 1", "line 2", "(END)"], "(END)"),
+            "less",
+        )
+        # python3 REPL
+        self.assertEqual(
+            detect_remote_app_from_screen(["Python 3.12.3", ">>> "], ">>> "),
+            "python3",
+        )
+        # nano
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                ["  GNU nano 7.2                 test.txt", "hello", "^G Help  ^O Write Out  ^X Exit"],
+                "hello",
+            ),
+            "nano",
+        )
+        # Regular bash prompt is not detected as an interactive app
+        self.assertEqual(
+            detect_remote_app_from_screen(["user@ai-dev:~$ ls", "file.txt", "user@ai-dev:~$ "], "user@ai-dev:~$ "),
+            "",
+        )
+
+    def test_extract_prompt_base_command(self) -> None:
+        self.assertEqual(extract_prompt_base_command("user@ai-dev:~$ htop"), "htop")
+        self.assertEqual(extract_prompt_base_command("user@ai-dev:~$ sudo vim /etc/hosts"), "vim")
+        self.assertEqual(extract_prompt_base_command("user@ai-dev:~$ "), "")
 
 
 if __name__ == "__main__":

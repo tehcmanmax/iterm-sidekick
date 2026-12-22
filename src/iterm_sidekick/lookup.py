@@ -17,7 +17,35 @@ SHELL_NAMES = frozenset({"zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", 
 
 REMOTE_SHELL_JOBS = frozenset({"ssh", "mosh", "mosh-client", "slogin"})
 
+INTERACTIVE_REMOTE_APPS = frozenset(
+    {
+        "vim",
+        "nvim",
+        "vi",
+        "view",
+        "htop",
+        "top",
+        "btop",
+        "less",
+        "more",
+        "man",
+        "python",
+        "python3",
+        "ipython",
+        "nano",
+        "tmux",
+        "lazygit",
+    }
+)
+
 _WRAPPER_COMMANDS = frozenset({"sudo", "env", "nohup"})
+
+_VIM_MODE_RE = re.compile(
+    r"-- (?:INSERT|VISUAL(?: LINE| BLOCK)?|REPLACE|COMMAND|TERMINAL|SELECT) --"
+)
+_VIM_RULER_RE = re.compile(r"\b\d+,\d+(?:-\d+)?\s+(?:Top|Bot|All|\d+%)\s*$")
+_IPYTHON_PROMPT_RE = re.compile(r"^In \[\d+\]:(?:\s|$)")
+_LESS_STATUS_RE = re.compile(r"^(?::|\(END\)|lines \d+-\d+|byte \d+|Pattern not found)")
 
 _PROMPT_PREFIX_RE = re.compile(
     r"^(?:"
@@ -735,14 +763,114 @@ def extract_typed_command_from_line(line: str | None) -> str:
     return base
 
 
+def is_prompt_line(line: str | None) -> bool:
+    """Return True if line starts with a recognized shell prompt."""
+    return bool(line and _PROMPT_PREFIX_RE.match(line))
+
+
+def extract_prompt_base_command(line: str | None) -> str:
+    """Return the normalized base command on a shell prompt line, even without a trailing space."""
+    if not line:
+        return ""
+    match = _PROMPT_PREFIX_RE.match(line)
+    if not match:
+        return ""
+    buf = line[match.end() :].strip()
+    if not buf:
+        return ""
+    words = buf.split()
+    idx = 0
+    while idx < len(words) and (
+        words[idx] in _WRAPPER_COMMANDS
+        or ("=" in words[idx] and not words[idx].startswith("-"))
+    ):
+        idx += 1
+    if idx >= len(words):
+        return ""
+    base = normalize_command(words[idx])
+    return base if _VALID_CMD_RE.match(base) else ""
+
+
+def detect_remote_app_from_screen(lines: list[str] | tuple[str, ...], cursor_line: str = "") -> str:
+    """Detect an active full-screen/interactive app (vim, htop, top, man, less, python3, nano)
+    from visible terminal screen lines inside a remote SSH session.
+    """
+    stripped_cursor = cursor_line.strip()
+    if (
+        cursor_line.startswith((">>> ", "... "))
+        or stripped_cursor in (">>>", "...")
+        or _IPYTHON_PROMPT_RE.match(cursor_line)
+    ):
+        return "python3"
+
+    if not lines:
+        return ""
+
+    top_lines = [line for line in lines[:6] if line.strip()]
+    top_blob = "\n".join(top_lines)
+    bottom = lines[-1].strip()
+    bottom_two = "\n".join(line.strip() for line in lines[-2:])
+
+    # htop: header has Mem[/Swp[ (or Tasks:/Load average:) and footer has F1Help/F10Quit
+    if ("F1Help" in bottom or "F10Quit" in bottom) and (
+        ("Mem[" in top_blob and "Swp[" in top_blob)
+        or ("Tasks:" in top_blob and "Load average:" in top_blob)
+    ):
+        return "htop"
+
+    # top (Linux procps or macOS)
+    first_nonempty = top_lines[0].strip() if top_lines else ""
+    if (first_nonempty.startswith("top - ") and "load average:" in first_nonempty) or (
+        "Processes:" in top_blob and "Load Avg:" in top_blob
+    ):
+        return "top"
+
+    # nano: header has GNU nano and footer has ^X
+    if "GNU nano " in first_nonempty and "^X" in bottom_two:
+        return "nano"
+
+    # man pager
+    if bottom.startswith("Manual page "):
+        return "man"
+
+    # vim / nvim: mode banner, ruler, splash text, or empty-buffer tilde column
+    if (
+        _VIM_MODE_RE.search(bottom)
+        or _VIM_RULER_RE.search(bottom)
+        or any("VIM - Vi IMproved" in line or "NVIM v" in line for line in lines)
+    ):
+        return "vim"
+    tilde_rows = sum(1 for line in lines[:-1] if line.strip() == "~")
+    if tilde_rows >= 3 and not is_prompt_line(cursor_line):
+        return "vim"
+
+    # less pager
+    if stripped_cursor == bottom and _LESS_STATUS_RE.match(bottom):
+        return "less"
+
+    return ""
+
+
 def render_context(
     cwd: str | Path | None = None,
     job_name: str | None = None,
     typed_cmd: str | None = None,
     sheets_dir: Path | None = None,
+    remote_app: str | None = None,
 ) -> str:
     """Render the full right-pane content for the current terminal state."""
-    # Priority 1: remote shell (ssh/mosh) with a command typed at the remote prompt
+    # Priority 1: interactive app running inside a remote shell (e.g. vim/htop over ssh)
+    if is_remote_shell_job(job_name) and remote_app:
+        remote_name = normalize_command(job_name)
+        rendered = render_command_help(
+            remote_app,
+            sheets_dir=sheets_dir,
+            source_label=f"{remote_name} · active app",
+        )
+        if rendered:
+            return rendered
+
+    # Priority 2: remote shell (ssh/mosh) with a command typed at the remote prompt
     if is_remote_shell_job(job_name) and typed_cmd:
         remote_name = normalize_command(job_name)
         rendered = render_command_help(
@@ -753,7 +881,7 @@ def render_context(
         if rendered:
             return rendered
 
-    # Priority 2: inside an interactive program (or idle at a remote ssh/mosh prompt)
+    # Priority 3: inside an interactive program (or idle at a remote ssh/mosh prompt)
     if job_name and not is_shell(job_name):
         rendered = render_command_help(job_name, sheets_dir=sheets_dir, source_label="active app")
         if rendered:
@@ -766,13 +894,13 @@ def render_context(
             f"Add one at:\n  {(sheets_dir or DEFAULT_SHEETS_DIR) / f'{base}.txt'}\n"
         )
 
-    # Priority 3: typing a command at the local ZSH prompt (e.g. "git ")
+    # Priority 4: typing a command at the local ZSH prompt (e.g. "git ")
     if typed_cmd:
         rendered = render_command_help(typed_cmd, sheets_dir=sheets_dir, source_label="typing")
         if rendered:
             return rendered
 
-    # Priority 4: directory context + general shell
+    # Priority 5: directory context + general shell
     target_cwd = Path(cwd).expanduser() if cwd else Path.cwd()
     short_cwd = str(target_cwd).replace(str(Path.home()), "~", 1)
     groups = detect_directory_groups(target_cwd)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "iterm-sidekick"
-version = "0.1.10"
+version = "0.1.11"
 description = "Always-visible right split pane for iTerm2 showing context-aware commands and interactive app cheatsheets"
 readme = "README.md"
 license = {text = "MIT"}
