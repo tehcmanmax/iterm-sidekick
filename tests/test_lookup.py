@@ -357,6 +357,45 @@ class TestLookup(unittest.TestCase):
             ),
             "nano",
         )
+        # lazygit
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                [
+                    "╭─[1]-Status──────╮",
+                    "╭─[2]-Files───────╮",
+                    "╭─[3]-Branches────╮",
+                    "q: quit  ?: menu",
+                ],
+                "",
+            ),
+            "lazygit",
+        )
+        # tmux status bar
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                [
+                    "user@ai-dev:~$ ",
+                    '[0] 0:bash*                                             "ai-dev" 00:45 22-Dec-26',
+                ],
+                "user@ai-dev:~$ ",
+            ),
+            "tmux",
+        )
+        # vim running inside tmux still detects vim
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                [
+                    "hello",
+                    "~",
+                    "~",
+                    "~",
+                    "-- INSERT --   1,5  All",
+                    '[0] 0:vim*                                              "ai-dev" 00:45 22-Dec-26',
+                ],
+                "hello",
+            ),
+            "vim",
+        )
         # Regular bash prompt is not detected as an interactive app
         self.assertEqual(
             detect_remote_app_from_screen(["user@ai-dev:~$ ls", "file.txt", "user@ai-dev:~$ "], "user@ai-dev:~$ "),

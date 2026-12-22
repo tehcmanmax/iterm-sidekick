@@ -84,6 +84,16 @@ class TestDaemonScreenExtraction(unittest.TestCase):
         screen = _FakeScreen(lines, cursor_x=26, cursor_y=158, lines_above=0)
         self.assertEqual(_extract_command_from_screen(screen), "git status")
 
+    def test_tmux_shows_sheet_when_idle_and_command_help_when_typing(self) -> None:
+        status = '[0] 0:bash*                                             "ai-dev" 00:45 22-Dec-26'
+        s_idle = _FakeScreen([_FakeLine("user@ai-dev:~$"), _FakeLine(status)], cursor_x=15, cursor_y=0)
+        cmd, app, _ = _inspect_remote_screen(s_idle, "")
+        self.assertEqual((cmd, app), ("", "tmux"))
+
+        s_typing = _FakeScreen([_FakeLine("user@ai-dev:~$ rg"), _FakeLine(status)], cursor_x=18, cursor_y=0)
+        cmd, app, _ = _inspect_remote_screen(s_typing, "")
+        self.assertEqual((cmd, app), ("rg", ""))
+
     def test_joins_soft_wrapped_prompt_lines(self) -> None:
         lines = [
             _FakeLine("user@ai-dev:~/very/long/path$ git", hard_eol=False),

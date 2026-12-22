@@ -46,6 +46,10 @@ _VIM_MODE_RE = re.compile(
 _VIM_RULER_RE = re.compile(r"\b\d+,\d+(?:-\d+)?\s+(?:Top|Bot|All|\d+%)\s*$")
 _IPYTHON_PROMPT_RE = re.compile(r"^In \[\d+\]:(?:\s|$)")
 _LESS_STATUS_RE = re.compile(r"^(?::|\(END\)|lines \d+-\d+|byte \d+|Pattern not found)")
+_LAZYGIT_PANEL_RE = re.compile(
+    r"(?:\[\d\]-|\b[1-5]\s+)(?:Status|Files|Local branches|Branches|Commits|Stash)\b"
+)
+_TMUX_STATUS_RE = re.compile(r"^\[[^\]]+\]\s+\d+:\S+[*#-]")
 
 _PROMPT_CORE = (
     r"^(?:"
@@ -823,7 +827,7 @@ def detect_remote_app_from_screen(lines: list[str] | tuple[str, ...], cursor_lin
     bottom_two = "\n".join(line.strip() for line in lines[-2:])
 
     # htop: header has Mem[/Swp[ (or Tasks:/Load average:) and footer has F1Help/F10Quit
-    if ("F1Help" in bottom or "F10Quit" in bottom) and (
+    if ("F1Help" in bottom_two or "F10Quit" in bottom_two) and (
         ("Mem[" in top_blob and "Swp[" in top_blob)
         or ("Tasks:" in top_blob and "Load average:" in top_blob)
     ):
@@ -836,18 +840,25 @@ def detect_remote_app_from_screen(lines: list[str] | tuple[str, ...], cursor_lin
     ):
         return "top"
 
+    # lazygit: numbered panel headers or menu footer with panel names
+    full_blob = "\n".join(lines)
+    if len(_LAZYGIT_PANEL_RE.findall(full_blob)) >= 2 or (
+        "?: menu" in bottom_two and ("Files" in full_blob or "Commits" in full_blob)
+    ):
+        return "lazygit"
+
     # nano: header has GNU nano and footer has ^X
     if "GNU nano " in first_nonempty and "^X" in bottom_two:
         return "nano"
 
     # man pager
-    if bottom.startswith("Manual page "):
+    if any(line.strip().startswith("Manual page ") for line in lines[-2:]):
         return "man"
 
     # vim / nvim: mode banner, ruler, splash text, or empty-buffer tilde column
     if (
-        _VIM_MODE_RE.search(bottom)
-        or _VIM_RULER_RE.search(bottom)
+        _VIM_MODE_RE.search(bottom_two)
+        or any(_VIM_RULER_RE.search(line.strip()) for line in lines[-2:])
         or any("VIM - Vi IMproved" in line or "NVIM v" in line for line in lines)
     ):
         return "vim"
@@ -858,6 +869,10 @@ def detect_remote_app_from_screen(lines: list[str] | tuple[str, ...], cursor_lin
     # less pager
     if stripped_cursor == bottom and _LESS_STATUS_RE.match(bottom):
         return "less"
+
+    # tmux: status bar on the bottom line (checked last so inner apps like vim/htop win)
+    if _TMUX_STATUS_RE.match(bottom):
+        return "tmux"
 
     return ""
 

@@ -1,0 +1,19 @@
+# Navigation
+1 - 5  Jump to Status / Files / Branches / Commits / Stash
+Tab / h l  Switch panel focus
+j / k  Move down / up
+?  Open keybindings menu
+q  Quit lazygit
+
+# Files & Commits
+Space  Stage / unstage file or hunk
+a  Stage / unstage all files
+c  Commit staged changes
+A  Amend last commit
+d  Discard changes
+
+# Branches & Remote
+n  Create new branch
+Space (Branches)  Checkout branch
+p / P  Pull / push current branch
+z / Ctrl+z  Undo / redo last action

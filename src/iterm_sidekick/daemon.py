@@ -104,6 +104,14 @@ def _inspect_remote_screen(
     # Check screen signatures first so editing shell/markdown lines inside vim/htop stays detected
     detected_app = detect_remote_app_from_screen(lines, cursor_line)
     if detected_app:
+        # Inside tmux, still show live typed-command help when typing at a shell prompt
+        if detected_app == "tmux" and is_prompt_line(cursor_line):
+            typed = extract_typed_command_from_line(cursor_line)
+            base = extract_prompt_base_command(cursor_line)
+            next_prompt_app = base if base in INTERACTIVE_REMOTE_APPS else "tmux"
+            if typed:
+                return typed, "", next_prompt_app
+            return "", "tmux", next_prompt_app
         return "", detected_app, last_prompt_app
 
     # Back at a remote shell prompt: clear active app and track typed/submitted command
