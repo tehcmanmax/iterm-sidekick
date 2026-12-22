@@ -12,7 +12,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .lookup import DEFAULT_SHEETS_DIR, render_context
+from .lookup import (
+    DEFAULT_SHEETS_DIR,
+    extract_typed_command_from_line,
+    is_remote_shell_job,
+    render_context,
+)
 
 RIGHT_PANE_FRACTION = 0.30
 STATE_ROOT = Path(tempfile.gettempdir()) / "iterm-sidekick"
@@ -26,8 +31,45 @@ class PaneState:
     cwd: str = ""
     job_name: str = "zsh"
     typed_cmd: str = ""
+    remote_typed_cmd: str = ""
     last_rendered: str = ""
     tasks: list[asyncio.Task] = field(default_factory=list)
+    remote_screen_task: asyncio.Task | None = None
+
+
+def _extract_command_from_screen(contents: object) -> str:
+    """Extract the typed command from the cursor line of an iTerm2 ScreenContents snapshot."""
+    if contents is None:
+        return ""
+    n_lines = getattr(contents, "number_of_lines", 0)
+    coord = getattr(contents, "cursor_coord", None)
+    if not n_lines or coord is None:
+        return ""
+    cursor_x = int(getattr(coord, "x", 0))
+    cursor_y = int(getattr(coord, "y", 0))
+    base_y = int(getattr(contents, "number_of_lines_above_screen", 0) or 0)
+
+    if 0 <= cursor_y - base_y < n_lines:
+        row_idx = cursor_y - base_y
+    elif 0 <= cursor_y < n_lines:
+        row_idx = cursor_y
+    else:
+        return ""
+
+    start_idx = row_idx
+    while start_idx > 0:
+        prev_line = contents.line(start_idx - 1)
+        if getattr(prev_line, "hard_eol", True):
+            break
+        start_idx -= 1
+
+    parts: list[str] = []
+    for i in range(start_idx, row_idx + 1):
+        text = contents.line(i).string
+        if i == row_idx and cursor_x > len(text):
+            text = text + (" " * (cursor_x - len(text)))
+        parts.append(text)
+    return extract_typed_command_from_line("".join(parts))
 
 
 def _viewer_command(state_file: Path) -> str:
@@ -39,10 +81,13 @@ def _viewer_command(state_file: Path) -> str:
 
 def _write_state(state: PaneState) -> None:
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
+    active_typed_cmd = (
+        state.remote_typed_cmd if is_remote_shell_job(state.job_name) else state.typed_cmd
+    )
     rendered = render_context(
         cwd=state.cwd or str(Path.home()),
         job_name=state.job_name,
-        typed_cmd=state.typed_cmd,
+        typed_cmd=active_typed_cmd,
         sheets_dir=DEFAULT_SHEETS_DIR,
     )
     if rendered == state.last_rendered:
@@ -143,6 +188,34 @@ def run_daemon() -> None:
             # Keep keyboard focus in the main left pane
             await main_session.async_activate()
 
+            async def watch_remote_screen() -> None:
+                try:
+                    contents = await main_session.async_get_screen_contents()
+                    cmd = _extract_command_from_screen(contents)
+                    if cmd != state.remote_typed_cmd:
+                        state.remote_typed_cmd = cmd
+                        _write_state(state)
+                    async with main_session.get_screen_streamer() as streamer:
+                        while sid in pairs and is_remote_shell_job(state.job_name):
+                            contents = await streamer.async_get()
+                            cmd = _extract_command_from_screen(contents)
+                            if cmd != state.remote_typed_cmd:
+                                state.remote_typed_cmd = cmd
+                                _write_state(state)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    pass
+
+            def sync_remote_watcher() -> None:
+                if is_remote_shell_job(state.job_name):
+                    if state.remote_screen_task is None or state.remote_screen_task.done():
+                        state.remote_screen_task = asyncio.create_task(watch_remote_screen())
+                elif state.remote_screen_task is not None:
+                    state.remote_screen_task.cancel()
+                    state.remote_screen_task = None
+                    state.remote_typed_cmd = ""
+
             # Attach VariableMonitors for path, jobName, user.sidekick_cwd, user.sidekick_cmd
             async def watch_var(var_name: str, attr: str) -> None:
                 try:
@@ -155,6 +228,8 @@ def run_daemon() -> None:
                         while sid in pairs:
                             val = await mon.async_get()
                             setattr(state, attr, "" if val is None else str(val))
+                            if attr == "job_name":
+                                sync_remote_watcher()
                             _write_state(state)
                 except Exception:
                     pass
@@ -165,11 +240,15 @@ def run_daemon() -> None:
                 asyncio.create_task(watch_var("jobName", "job_name")),
                 asyncio.create_task(watch_var("user.sidekick_cmd", "typed_cmd")),
             ]
+            sync_remote_watcher()
 
         async def close_helper_for(main_sid: str) -> None:
             state = pairs.pop(main_sid, None)
             if state is None:
                 return
+            if state.remote_screen_task is not None:
+                state.remote_screen_task.cancel()
+                state.remote_screen_task = None
             for task in state.tasks:
                 task.cancel()
             if state.helper_session_id:
@@ -247,6 +326,9 @@ def run_daemon() -> None:
                         for m_sid, st in list(pairs.items()):
                             if st.helper_session_id == session_id:
                                 st.helper_session_id = None
+                                if st.remote_screen_task is not None:
+                                    st.remote_screen_task.cancel()
+                                    st.remote_screen_task = None
                                 for task in st.tasks:
                                     task.cancel()
                                 pairs.pop(m_sid, None)

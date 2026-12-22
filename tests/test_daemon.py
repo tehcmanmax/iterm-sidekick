@@ -1,0 +1,71 @@
+"""Tests for daemon screen-reading helpers used during SSH sessions."""
+
+from __future__ import annotations
+
+import unittest
+from dataclasses import dataclass
+
+from iterm_sidekick.daemon import _extract_command_from_screen
+
+
+@dataclass
+class _FakePoint:
+    x: int
+    y: int
+
+
+@dataclass
+class _FakeLine:
+    string: str
+    hard_eol: bool = True
+
+
+class _FakeScreen:
+    def __init__(
+        self,
+        lines: list[_FakeLine],
+        cursor_x: int,
+        cursor_y: int,
+        lines_above: int = 0,
+    ) -> None:
+        self._lines = lines
+        self.number_of_lines = len(lines)
+        self.cursor_coord = _FakePoint(cursor_x, cursor_y)
+        self.number_of_lines_above_screen = lines_above
+
+    def line(self, index: int) -> _FakeLine:
+        return self._lines[index]
+
+
+class TestDaemonScreenExtraction(unittest.TestCase):
+    def test_pads_trailing_space_using_cursor_x(self) -> None:
+        # iTerm2 strips trailing spaces from line.string; cursor_x after "ls " is 18
+        line = "user@ai-dev:~$ ls"
+        screen = _FakeScreen([_FakeLine(line)], cursor_x=len(line) + 1, cursor_y=0)
+        self.assertEqual(_extract_command_from_screen(screen), "ls")
+
+        # Without trailing space, cursor_x == len(line) -> no trigger yet
+        screen_no_space = _FakeScreen([_FakeLine(line)], cursor_x=len(line), cursor_y=0)
+        self.assertEqual(_extract_command_from_screen(screen_no_space), "")
+
+    def test_handles_scrollback_offset_in_cursor_y(self) -> None:
+        lines = [
+            _FakeLine("user@ai-dev:~$ pwd"),
+            _FakeLine("/home/user"),
+            _FakeLine("user@ai-dev:~$ rg --files"),
+        ]
+        # Absolute cursor_y = lines_above (120) + row_idx (2)
+        screen = _FakeScreen(lines, cursor_x=len(lines[2].string) + 1, cursor_y=122, lines_above=120)
+        self.assertEqual(_extract_command_from_screen(screen), "rg")
+
+    def test_joins_soft_wrapped_prompt_lines(self) -> None:
+        lines = [
+            _FakeLine("user@ai-dev:~/very/long/path$ git", hard_eol=False),
+            _FakeLine(" status", hard_eol=True),
+        ]
+        screen = _FakeScreen(lines, cursor_x=len(lines[1].string) + 1, cursor_y=1)
+        self.assertEqual(_extract_command_from_screen(screen), "git status")
+
+
+if __name__ == "__main__":
+    unittest.main()

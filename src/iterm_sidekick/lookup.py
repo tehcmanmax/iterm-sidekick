@@ -15,6 +15,23 @@ DEFAULT_SHEETS_DIR = Path.home() / ".config" / "iterm-helper" / "sheets"
 
 SHELL_NAMES = frozenset({"zsh", "-zsh", "bash", "-bash", "fish", "-fish", "sh", "login"})
 
+REMOTE_SHELL_JOBS = frozenset({"ssh", "mosh", "mosh-client", "slogin"})
+
+_WRAPPER_COMMANDS = frozenset({"sudo", "env", "nohup"})
+
+_PROMPT_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:\([^)]+\)\s*)*"
+    r"(?:"
+    r"[\w.-]+@[\w.-]+[^\n$#%>❯➜›»]*?[$#%>❯➜›»]"
+    r"|\[[^\]]+\]\s*[$#%]"
+    r"|➜\s+\S+"
+    r"|(?:~|/[^\s$#%]*)\s*#"
+    r"|(?:(?:~|/[^\s$#%]*)\s+)?[$%❯›»>]"
+    r")"
+    r")\s+"
+)
+
 COMMAND_ALIASES = {
     "nvim": "vim",
     "vi": "vim",
@@ -672,6 +689,52 @@ def render_command_help(
     return None
 
 
+def is_remote_shell_job(job_name: str | None) -> bool:
+    """Return True if job_name is a remote shell client (e.g. ssh, mosh)."""
+    if not job_name:
+        return False
+    return normalize_command(job_name) in REMOTE_SHELL_JOBS
+
+
+def extract_typed_command_from_line(line: str | None) -> str:
+    """Extract '<command>' or '<command> <subcommand>' from a terminal prompt line.
+
+    Triggers only once the user has typed a space after the command (matching sidekick.zsh).
+    """
+    if not line:
+        return ""
+    match = _PROMPT_PREFIX_RE.match(line)
+    if not match:
+        return ""
+    buf = line[match.end() :]
+    if " " not in buf:
+        return ""
+    trimmed = buf.lstrip()
+    if not trimmed:
+        return ""
+    words = trimmed.split()
+    idx = 0
+    while idx < len(words) and (
+        words[idx] in _WRAPPER_COMMANDS
+        or ("=" in words[idx] and not words[idx].startswith("-"))
+    ):
+        idx += 1
+    if idx >= len(words):
+        return ""
+    base = words[idx]
+    if not _VALID_CMD_RE.match(normalize_command(base)):
+        return ""
+    base_pos = trimmed.find(base)
+    rest = trimmed[base_pos + len(base) :]
+    if not rest or not rest[0].isspace():
+        return ""
+    if idx + 1 < len(words):
+        sub = words[idx + 1]
+        if not sub.startswith("-") and _VALID_CMD_RE.match(sub):
+            return f"{base} {sub}"
+    return base
+
+
 def render_context(
     cwd: str | Path | None = None,
     job_name: str | None = None,
@@ -679,7 +742,18 @@ def render_context(
     sheets_dir: Path | None = None,
 ) -> str:
     """Render the full right-pane content for the current terminal state."""
-    # Priority 1: inside an interactive program
+    # Priority 1: remote shell (ssh/mosh) with a command typed at the remote prompt
+    if is_remote_shell_job(job_name) and typed_cmd:
+        remote_name = normalize_command(job_name)
+        rendered = render_command_help(
+            typed_cmd,
+            sheets_dir=sheets_dir,
+            source_label=f"{remote_name} · typing",
+        )
+        if rendered:
+            return rendered
+
+    # Priority 2: inside an interactive program (or idle at a remote ssh/mosh prompt)
     if job_name and not is_shell(job_name):
         rendered = render_command_help(job_name, sheets_dir=sheets_dir, source_label="active app")
         if rendered:
@@ -692,13 +766,13 @@ def render_context(
             f"Add one at:\n  {(sheets_dir or DEFAULT_SHEETS_DIR) / f'{base}.txt'}\n"
         )
 
-    # Priority 2: typing a command at the ZSH prompt (e.g. "git ")
+    # Priority 3: typing a command at the local ZSH prompt (e.g. "git ")
     if typed_cmd:
         rendered = render_command_help(typed_cmd, sheets_dir=sheets_dir, source_label="typing")
         if rendered:
             return rendered
 
-    # Priority 3: directory context + general shell
+    # Priority 4: directory context + general shell
     target_cwd = Path(cwd).expanduser() if cwd else Path.cwd()
     short_cwd = str(target_cwd).replace(str(Path.home()), "~", 1)
     groups = detect_directory_groups(target_cwd)

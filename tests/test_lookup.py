@@ -10,6 +10,8 @@ from unittest.mock import patch
 from iterm_sidekick.lookup import (
     extract_help_commands,
     extract_help_options,
+    extract_typed_command_from_line,
+    is_remote_shell_job,
     is_shell,
     normalize_command,
     parse_command_tokens,
@@ -246,6 +248,48 @@ class TestLookup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = render_context(cwd=tmp, job_name="zsh", typed_cmd="", sheets_dir=Path(tmp))
             self.assertIn("General Shell", out)
+
+    def test_is_remote_shell_job(self) -> None:
+        self.assertTrue(is_remote_shell_job("ssh"))
+        self.assertTrue(is_remote_shell_job("/usr/bin/ssh"))
+        self.assertTrue(is_remote_shell_job("mosh-client"))
+        self.assertFalse(is_remote_shell_job("zsh"))
+        self.assertFalse(is_remote_shell_job("vim"))
+
+    def test_extract_typed_command_from_line(self) -> None:
+        self.assertEqual(extract_typed_command_from_line("user@ai-dev:~$ ls "), "ls")
+        self.assertEqual(extract_typed_command_from_line("user@ai-dev:~$ ls rg "), "ls rg")
+        self.assertEqual(extract_typed_command_from_line("user@ai-dev:~/repo (main)$ git diff "), "git diff")
+        self.assertEqual(extract_typed_command_from_line("root@server:/var/log# tail -f "), "tail")
+        self.assertEqual(extract_typed_command_from_line("[user@host ~]$ docker compose "), "docker compose")
+        self.assertEqual(extract_typed_command_from_line("(.venv) user@ai-dev:~/app$ sudo docker ps "), "docker ps")
+        self.assertEqual(extract_typed_command_from_line("user@host ~> rg foo "), "rg foo")
+        self.assertEqual(extract_typed_command_from_line("❯ git status "), "git status")
+        self.assertEqual(extract_typed_command_from_line("> rg "), "rg")
+        self.assertEqual(extract_typed_command_from_line("user@ai-dev:~$ echo $HOME "), "echo")
+
+        # No trailing space yet, empty prompt, or non-prompt lines should return ""
+        self.assertEqual(extract_typed_command_from_line("user@ai-dev:~$ ls"), "")
+        self.assertEqual(extract_typed_command_from_line("user@ai-dev:~$ "), "")
+        self.assertEqual(extract_typed_command_from_line("# comment in vim "), "")
+        self.assertEqual(extract_typed_command_from_line("Total: 100% done "), "")
+        self.assertEqual(extract_typed_command_from_line("    $ indented line "), "")
+
+    def test_ssh_shows_typed_command_help_and_falls_back_to_ssh_sheet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sheets = Path(tmp)
+            (sheets / "ssh.txt").write_text("# SSH\n~.  Force-close\n", encoding="utf-8")
+            (sheets / "git.txt").write_text("# Git\ngit status  Check status\n", encoding="utf-8")
+
+            # Typing a command inside SSH refreshes to that command's help
+            out_typing = render_context(cwd=tmp, job_name="ssh", typed_cmd="git", sheets_dir=sheets)
+            self.assertIn("git (ssh · typing)", out_typing)
+            self.assertIn("git status", out_typing)
+
+            # Empty typed command inside SSH shows the SSH cheatsheet
+            out_idle = render_context(cwd=tmp, job_name="ssh", typed_cmd="", sheets_dir=sheets)
+            self.assertIn("ssh (active app)", out_idle)
+            self.assertIn("Force-close", out_idle)
 
 
 if __name__ == "__main__":
