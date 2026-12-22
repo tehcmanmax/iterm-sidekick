@@ -158,20 +158,20 @@ def run_daemon() -> None:
 
             async def watch_remote_screen() -> None:
                 try:
-                    contents = await asyncio.wait_for(
-                        main_session.async_get_screen_contents(), timeout=3.0
-                    )
-                    cmd = _extract_command_from_screen(contents)
-                    if cmd != state.remote_typed_cmd:
-                        state.remote_typed_cmd = cmd
-                        _write_state(state)
-                    async with main_session.get_screen_streamer() as streamer:
-                        while sid in pairs and is_remote_shell_job(state.job_name):
-                            contents = await streamer.async_get()
+                    while sid in pairs and is_remote_shell_job(state.job_name):
+                        session = app.get_session_by_id(sid) or main_session
+                        try:
+                            contents = await asyncio.wait_for(
+                                session.async_get_screen_contents(), timeout=2.0
+                            )
+                        except asyncio.TimeoutError:
+                            contents = None
+                        if contents is not None:
                             cmd = _extract_command_from_screen(contents)
                             if cmd != state.remote_typed_cmd:
                                 state.remote_typed_cmd = cmd
                                 _write_state(state)
+                        await asyncio.sleep(0.15)
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
@@ -285,7 +285,7 @@ def run_daemon() -> None:
             # Keep keyboard focus in the main left pane without stealing macOS window focus
             try:
                 await asyncio.wait_for(
-                    main_session.async_activate(select_session=True, order_window_front=False),
+                    main_session.async_activate(select_tab=False, order_window_front=False),
                     timeout=3.0,
                 )
             except Exception as exc:
