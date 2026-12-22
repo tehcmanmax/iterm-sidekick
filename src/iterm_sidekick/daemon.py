@@ -63,7 +63,13 @@ def _read_cursor_line_and_screen(contents: object) -> tuple[str, list[str]]:
     elif 0 <= cursor_y - base_y < n_lines:
         row_idx = cursor_y - base_y
     else:
-        return "", lines
+        row_idx = -1
+        for i in range(n_lines - 1, -1, -1):
+            if lines[i].strip():
+                row_idx = i
+                break
+        if row_idx < 0:
+            return "", lines
 
     start_idx = row_idx
     while start_idx > 0:

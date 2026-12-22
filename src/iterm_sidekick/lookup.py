@@ -47,7 +47,7 @@ _VIM_RULER_RE = re.compile(r"\b\d+,\d+(?:-\d+)?\s+(?:Top|Bot|All|\d+%)\s*$")
 _IPYTHON_PROMPT_RE = re.compile(r"^In \[\d+\]:(?:\s|$)")
 _LESS_STATUS_RE = re.compile(r"^(?::|\(END\)|lines \d+-\d+|byte \d+|Pattern not found)")
 
-_PROMPT_PREFIX_RE = re.compile(
+_PROMPT_CORE = (
     r"^(?:"
     r"(?:\([^)]+\)\s*)*"
     r"(?:"
@@ -57,8 +57,10 @@ _PROMPT_PREFIX_RE = re.compile(
     r"|(?:~|/[^\s$#%]*)\s*#"
     r"|(?:(?:~|/[^\s$#%]*)\s+)?[$%❯›»>]"
     r")"
-    r")\s+"
+    r")"
 )
+_PROMPT_PREFIX_RE = re.compile(_PROMPT_CORE + r"\s+")
+_PROMPT_LINE_RE = re.compile(_PROMPT_CORE + r"(?:\s+|$)")
 
 COMMAND_ALIASES = {
     "nvim": "vim",
@@ -765,7 +767,7 @@ def extract_typed_command_from_line(line: str | None) -> str:
 
 def is_prompt_line(line: str | None) -> bool:
     """Return True if line starts with a recognized shell prompt."""
-    return bool(line and _PROMPT_PREFIX_RE.match(line))
+    return bool(line and _PROMPT_LINE_RE.match(line))
 
 
 def extract_prompt_base_command(line: str | None) -> str:

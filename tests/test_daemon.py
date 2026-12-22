@@ -73,6 +73,17 @@ class TestDaemonScreenExtraction(unittest.TestCase):
         cmd, app, _ = _inspect_remote_screen(screen, "")
         self.assertEqual((cmd, app), ("", "python3"))
 
+    def test_falls_back_to_last_nonempty_line_when_cursor_y_exceeds_buffer(self) -> None:
+        lines = [
+            _FakeLine("user@ai-dev:~$ exit()"),
+            _FakeLine("user@ai-dev:~$ git status"),
+            _FakeLine(""),
+            _FakeLine(""),
+        ]
+        # Simulates iTerm2 reporting cursor_y > number_of_lines with lines_above=0 after alt-screen exit
+        screen = _FakeScreen(lines, cursor_x=26, cursor_y=158, lines_above=0)
+        self.assertEqual(_extract_command_from_screen(screen), "git status")
+
     def test_joins_soft_wrapped_prompt_lines(self) -> None:
         lines = [
             _FakeLine("user@ai-dev:~/very/long/path$ git", hard_eol=False),
