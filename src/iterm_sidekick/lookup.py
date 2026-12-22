@@ -49,7 +49,7 @@ _LESS_STATUS_RE = re.compile(r"^(?::|\(END\)|lines \d+-\d+|byte \d+|Pattern not 
 _LAZYGIT_PANEL_RE = re.compile(
     r"(?:\[\d\]-|\b[1-5]\s+)(?:Status|Files|Local branches|Branches|Commits|Stash)\b"
 )
-_TMUX_STATUS_RE = re.compile(r"^\[[^\]]+\]\s+\d+:\S+[*#-]")
+_TMUX_STATUS_RE = re.compile(r"^\[[^\]]+(?:\]\s+|[^\s\]]*)\d+:\S+[*#-](?:\s|$)")
 
 _PROMPT_CORE = (
     r"^(?:"

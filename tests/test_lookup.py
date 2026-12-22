@@ -370,12 +370,22 @@ class TestLookup(unittest.TestCase):
             ),
             "lazygit",
         )
-        # tmux status bar
+        # tmux status bar (standard and truncated long session name)
         self.assertEqual(
             detect_remote_app_from_screen(
                 [
                     "user@ai-dev:~$ ",
                     '[0] 0:bash*                                             "ai-dev" 00:45 22-Dec-26',
+                ],
+                "user@ai-dev:~$ ",
+            ),
+            "tmux",
+        )
+        self.assertEqual(
+            detect_remote_app_from_screen(
+                [
+                    "user@ai-dev:~$ ",
+                    '[sidekick-0:bash*                                       "ai-dev" 00:47 22-Dec-26',
                 ],
                 "user@ai-dev:~$ ",
             ),
